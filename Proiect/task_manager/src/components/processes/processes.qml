@@ -347,22 +347,47 @@ Item {
     property var contextProcess: null
     Menu {
         id: processContextMenu
+
         MenuItem {
             text: "End task"
             onTriggered: if (root.contextProcess) root.endTaskRequested(root.contextProcess.pid)
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                hoverEnabled: true 
+            }
         }
         MenuSeparator {}
         MenuItem {
             text: "Open file location"
             onTriggered: if (root.contextProcess) root.openFileLocationRequested(root.contextProcess.path)
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                hoverEnabled: true 
+            }
         }
         MenuItem {
             text: "Search online"
             onTriggered: if (root.contextProcess) root.searchOnlineRequested(root.contextProcess.appName)
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                hoverEnabled: true 
+            }
         }
         MenuItem {
             text: "Properties"
             onTriggered: if (root.contextProcess) root.propertiesRequested(root.contextProcess.path)
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                hoverEnabled: true 
+            }
         }
     }
 
@@ -376,7 +401,7 @@ Item {
         anchors.leftMargin: Theme.sp8
         anchors.rightMargin: Theme.sp8
         anchors.bottomMargin: 21
-        radius: 16
+        radius: Theme.sp4
         color: Theme.surfaceBackground
         border.width: 1
         border.color: Theme.cardBorder
@@ -625,6 +650,7 @@ Item {
             Rectangle {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 49
+                radius: Theme.sp4
                 color: Theme.surfaceBackground
 
                 Rectangle {
@@ -682,12 +708,12 @@ Item {
         MouseArea {
             id: rowHover
             anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
             hoverEnabled: true
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             onClicked: (mouse) => {
-                if (mouse.button === Qt.RightButton) {
+                if (mouse.button === Qt.RightButton) 
                     rowRoot.rightClicked(rowRoot.processItem)
-                }
             }
         }
 
@@ -704,8 +730,7 @@ Item {
                 Rectangle {
                     visible: !rowRoot.isChild && rowRoot.hasChildren
                     anchors.centerIn: parent
-                    width: Theme.sp8
-                    height: Theme.sp8
+                    width: Theme.sp8; height: Theme.sp8
                     radius: Theme.sp2
                     color: rowRoot.isExpanded ? Theme.chevronExpandedBg : Theme.chevronCollapsedBg
 

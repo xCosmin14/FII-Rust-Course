@@ -4,8 +4,7 @@ import ".."
 
 Item {
     id: root
-    implicitWidth: 1920
-    implicitHeight: 952
+    implicitWidth: Window.width; implicitHeight: 952
 
     property int selectedIndex: 0
 
@@ -136,6 +135,27 @@ Item {
 
     readonly property var currentResource: resourcesModel[selectedIndex]
 
+    function selectNext() {
+        selectedIndex = (selectedIndex + 1) % resourcesModel.length
+    }
+
+    function selectPrevious() {
+        selectedIndex = (selectedIndex - 1 + resourcesModel.length) % resourcesModel.length
+    }
+
+    Component.onCompleted: root.forceActiveFocus()
+    onVisibleChanged: if (visible) root.forceActiveFocus()
+
+    Keys.onTabPressed: (event) => {
+        selectNext()
+        event.accepted = true
+    }
+
+    Keys.onBacktabPressed: (event) => {
+        selectPrevious()
+        event.accepted = true
+    }
+
     RowLayout {
         anchors.fill: parent
         anchors.leftMargin: Math.max(12, Math.min(32, root.width * 0.018))
@@ -179,18 +199,24 @@ Item {
 
                     Repeater {
                         model: root.resourcesModel
+
                         delegate: Rectangle {
                             id: itemCard
                             required property var modelData
                             required property int index
                             readonly property bool isSelected: index === root.selectedIndex
+                            readonly property bool isHovered: cardMouseArea.containsMouse
                             readonly property real scaleFactor: Math.min(1.0, itemCard.height / 115.0)
 
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             radius: 12
-                            color: isSelected ? Theme.resourceItemSelectedBg : Theme.plotBackground
-                            border.color: isSelected ? Theme.resourceItemSelectedBorder : Theme.resourceItemBorder
+                            color: isSelected
+                                ? Theme.resourceItemSelectedBg
+                                : (isHovered ? Qt.rgba(0.384, 0.180, 1.0, 0.035) : Theme.plotBackground)
+                            border.color: isSelected
+                                        ? Theme.resourceItemSelectedBorder
+                                        : (isHovered ? Qt.rgba(0.384, 0.180, 1.0, 0.16) : Theme.resourceItemBorder)
                             border.width: 1
 
                             RowLayout {
@@ -253,8 +279,10 @@ Item {
                             }
 
                             MouseArea {
+                                id: cardMouseArea
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
+                                hoverEnabled: true
                                 onClicked: root.selectedIndex = index
                             }
                         }
@@ -266,14 +294,11 @@ Item {
         // Panoul drept: Loader dinamic pentru modulul resursei selectate
         Loader {
             id: detailLoader
-            Layout.fillWidth: true
-            Layout.fillHeight: true
+            Layout.fillWidth: true; Layout.fillHeight: true
             source: root.currentResource.sourceFile
 
             onLoaded: {
-                if (item) {
-                    item.resourceData = Qt.binding(function() { return root.currentResource; });
-                }
+                if (item) item.resourceData = Qt.binding(function() { return root.currentResource; });
             }
         }
     }

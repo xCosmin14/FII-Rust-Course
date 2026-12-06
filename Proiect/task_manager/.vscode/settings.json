@@ -1,0 +1,10 @@
+{
+  "qt-core.additionalQtPaths": [
+    "C:\\Qt\\6.10.1\\msvc2022_64"
+  ],
+  "qt-qml.doNotAskForQmllsDownload": true,
+  "qt-qml.qmlls.enabled": false,
+  "files.exclude": {
+    "**/target": true
+  }
+}

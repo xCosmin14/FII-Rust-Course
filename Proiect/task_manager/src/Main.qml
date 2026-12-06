@@ -20,6 +20,42 @@ ApplicationWindow {
     readonly property var tabNames: ["Processes", "Performance", "Startup"]
     readonly property var updateSpeedOptions: ["High", "Medium", "Low", "Paused"]
 
+
+    Shortcut {
+        sequence: "1"
+        onActivated: {
+            AppState.set_active_tab(0)
+            appWindow.currentTabIndex = 0
+        }
+    }
+
+    Shortcut {
+        sequence: "2"
+        onActivated: {
+            AppState.set_active_tab(1)
+            appWindow.currentTabIndex = 1
+        }
+    }
+
+    Shortcut {
+        sequence: "3"
+        onActivated: {
+            AppState.set_active_tab(2)
+            appWindow.currentTabIndex = 2
+        }
+    }
+
+    Shortcut {
+    sequence: "F11"
+    onActivated: 
+    {
+        if (appWindow.visibility === Window.Maximized || appWindow.visibility === Window.FullScreen)
+            appWindow.showNormal()
+        else appWindow.showMaximized()
+        
+    }}
+
+
     Component.onCompleted: {
         var savedDefault = AppState.default_tab()
         if (savedDefault >= 0 && savedDefault < tabNames.length) {

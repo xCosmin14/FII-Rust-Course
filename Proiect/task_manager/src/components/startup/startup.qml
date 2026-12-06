@@ -307,9 +307,7 @@ Item {
             hoverEnabled: true
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             onClicked: (mouse) => {
-                if (mouse.button === Qt.RightButton) {
-                    rowRoot.rightClicked(rowRoot.entryItem)
-                }
+                if (mouse.button === Qt.RightButton) rowRoot.rightClicked(rowRoot.entryItem)
             }
         }
 
