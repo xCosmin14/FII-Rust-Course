@@ -5,3 +5,14 @@ edition = "2024"
 
 [dependencies]
 qtbridge = { version = "*", features = ["linkme", "serde_json"] }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+] }

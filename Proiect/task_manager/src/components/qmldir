@@ -1,0 +1,6 @@
+module Components
+
+singleton MetricsTheme 1.0 Theme.qml
+HistoryChart 1.0 metrics/HistoryChart.qml
+MetricItem 1.0 metrics/MetricItem.qml
+Metrics 1.0 metrics/metrics.qml
