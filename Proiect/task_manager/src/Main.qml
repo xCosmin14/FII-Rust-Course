@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import task_manager
 
+
 ApplicationWindow {
     id: appWindow
 
@@ -65,6 +66,7 @@ ApplicationWindow {
         AppState.set_active_tab(currentTabIndex)
     }
 
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -91,7 +93,7 @@ ApplicationWindow {
 
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: Theme.sp4; anchors.rightMargin: Theme.sp4
+                anchors.leftMargin: Theme.sp8; anchors.rightMargin: Theme.sp8
                 spacing: Theme.sp8
 
                 RowLayout {
@@ -128,7 +130,11 @@ ApplicationWindow {
                     PillDropdown {
                         model: appWindow.updateSpeedOptions
                         currentValue: appWindow.updateSpeed
-                        onSelected: (val) => appWindow.updateSpeed = val
+                        onSelected: (val) => {
+                            appWindow.updateSpeed = val
+                            Processes.set_refresh_speed(val)
+                            if (processesLoader.item) processesLoader.item.refreshIntervalMs = Processes.refresh_speed_ms()
+                        }
                     }
                 }
 
@@ -181,9 +187,7 @@ ApplicationWindow {
             }
         }
 
-        // =====================================================================
-        // 2. Section Tabs Bar (Processes | Performance | Startup)
-        // =====================================================================
+        // 2. Section Tabs Bar 
         Rectangle {
             id: sectionTabsBar
             Layout.fillWidth: true; Layout.preferredHeight: 48
@@ -191,7 +195,7 @@ ApplicationWindow {
 
             Row {
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.left: parent.left; anchors.leftMargin: Theme.sp4
+                anchors.left: parent.left; anchors.leftMargin: Theme.sp8
                 spacing: Theme.sp2
 
                 Repeater {
@@ -232,6 +236,18 @@ ApplicationWindow {
                     }
                 }
             }
+
+            PillSearchBar {
+            id: searchBar
+            anchors.right: parent.right; anchors.rightMargin: Theme.sp8
+            anchors.verticalCenter: parent.verticalCenter
+            
+            placeholderText: "Filter processes..."
+            onSearchTextChanged: (query) => {
+                var json = Processes.filter_by_name(query)
+                if (processesLoader.item) processesLoader.item.applyProcessesJson(json)
+            }
+        }
         }
 
         StackLayout {
@@ -239,6 +255,7 @@ ApplicationWindow {
             currentIndex: appWindow.currentTabIndex
 
             Loader {
+                id: processesLoader
                 source: "qrc:/app/components/processes/processes.qml"
                 onLoaded: item.groupByType = Qt.binding(() => appWindow.groupByType)
             }
@@ -257,7 +274,7 @@ ApplicationWindow {
         property string currentValue: ""
         signal selected(string value)
 
-        width: 140; height: 32
+        width: 140; height: Theme.sp8
         radius: Theme.sp4
         color: Theme.controlFill
         border.width: 0.5; border.color: Theme.controlBorder
@@ -265,7 +282,7 @@ ApplicationWindow {
         RowLayout {
             anchors.fill: parent
             anchors.leftMargin: Theme.sp4; anchors.rightMargin: 12
-            spacing: 4
+            spacing: Theme.sp1
 
             Text {
                 Layout.fillWidth: true
@@ -313,6 +330,90 @@ ApplicationWindow {
                     required property string modelData
                     text: modelData
                     onTriggered: dropdownRoot.selected(modelData)
+                }
+            }
+        }
+    }
+
+
+    component PillSearchBar: Rectangle {
+        id: searchRoot
+        property string placeholderText: "Filter processes..."
+        property alias text: searchInput.text
+        signal searchTextChanged(string query)
+
+        visible: appWindow.currentTabIndex === 0
+
+        width: 324; height: Theme.sp8
+        radius: Theme.sp4
+        color: Theme.controlFill
+        border.width: 0.5
+        border.color: searchInput.activeFocus ? Theme.accentHover : Theme.controlBorder
+
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.IBeamCursor
+            onClicked: searchInput.forceActiveFocus()
+        }
+
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: Theme.sp4; anchors.rightMargin: 12
+            spacing: Theme.sp2
+
+            Canvas {
+                Layout.preferredWidth: 14; Layout.preferredHeight: 14
+                opacity: Theme.levelDropdownChevron
+                onPaint: {
+                    var ctx = getContext("2d")
+                    ctx.clearRect(0, 0, width, height)
+                    ctx.strokeStyle = Theme.controlText
+                    ctx.lineWidth = 1.6
+                    ctx.lineCap = "round"
+
+                    ctx.beginPath()
+                    ctx.arc(5.5, 5.5, 4, 0, Math.PI * 2)
+                    ctx.stroke()
+
+                    ctx.beginPath()
+                    ctx.moveTo(8.4, 8.4)
+                    ctx.lineTo(12.5, 12.5)
+                    ctx.stroke()
+                }
+            }
+
+            Item {
+                Layout.fillWidth: true; Layout.fillHeight: true
+
+                Text {
+                    anchors.fill: parent
+                    verticalAlignment: Text.AlignVCenter
+                    text: searchRoot.placeholderText
+                    visible: searchInput.text.length === 0
+                    elide: Text.ElideRight
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fsSmall
+                    font.letterSpacing: 0.48
+                    color: Theme.controlText; opacity: 0.55
+                }
+
+                TextInput {
+                    id: searchInput
+                    anchors.fill: parent
+                    verticalAlignment: TextInput.AlignVCenter
+                    clip: true
+                    selectByMouse: true
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fsSmall
+                    font.letterSpacing: 0.48
+                    color: Theme.controlText
+                    selectionColor: Theme.accentHover
+                    selectedTextColor: "#ffffff"
+
+                    onTextChanged: searchRoot.searchTextChanged(text)
+                    Keys.onEscapePressed: {
+                        if (text.length > 0) text = ""; else focus = false
+                    }
                 }
             }
         }

@@ -1,5 +1,8 @@
 use qtbridge::{include_bytes_qml, qobject, QApp};
 
+#[path = "components/processes/processes.rs"]
+mod processes;
+
 #[derive(Default)]
 pub struct AppState {
     active_tab: u8,
@@ -37,6 +40,7 @@ fn main() {
 
     QApp::new()
         .register::<AppState>()
+        .register::<processes::Processes>()
         .load_qml_from_file("qrc:/app/Main.qml")
         .run();
 }

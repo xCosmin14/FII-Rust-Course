@@ -170,8 +170,7 @@ Item {
             Layout.preferredWidth: Math.max(260, Math.min(416, root.width * 0.25))
             Layout.fillHeight: true
             color: Theme.cardSurface
-            border.color: Theme.cardBorder
-            border.width: 1
+            border.color: Theme.cardBorder; border.width: 1
             radius: 16
             clip: true
 
@@ -193,8 +192,7 @@ Item {
                 }
 
                 ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
+                    Layout.fillWidth: true; Layout.fillHeight: true
                     spacing: Math.max(6, Math.min(12, sidebarCard.height * 0.013))
 
                     Repeater {
@@ -208,15 +206,14 @@ Item {
                             readonly property bool isHovered: cardMouseArea.containsMouse
                             readonly property real scaleFactor: Math.min(1.0, itemCard.height / 115.0)
 
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
+                            Layout.fillWidth: true; Layout.fillHeight: true
                             radius: 12
                             color: isSelected
                                 ? Theme.resourceItemSelectedBg
                                 : (isHovered ? Qt.rgba(0.384, 0.180, 1.0, 0.035) : Theme.plotBackground)
                             border.color: isSelected
-                                        ? Theme.resourceItemSelectedBorder
-                                        : (isHovered ? Qt.rgba(0.384, 0.180, 1.0, 0.16) : Theme.resourceItemBorder)
+                                ? Theme.resourceItemSelectedBorder
+                                : (isHovered ? Qt.rgba(0.384, 0.180, 1.0, 0.16) : Theme.resourceItemBorder)
                             border.width: 1
 
                             RowLayout {
@@ -227,7 +224,6 @@ Item {
                                 anchors.bottomMargin: anchors.topMargin
                                 spacing: Math.max(10, Math.min(20, itemCard.width * 0.05))
 
-                                // Mini-grafic sparkline care se micșorează odată cu cardul
                                 HistoryChart {
                                     Layout.preferredWidth: Math.max(68, Math.min(128, itemCard.width * 0.34))
                                     Layout.preferredHeight: Math.max(32, Math.min(68, itemCard.height * 0.62))
@@ -241,8 +237,7 @@ Item {
 
                                 // Texte sumar resursă
                                 ColumnLayout {
-                                    Layout.fillWidth: true
-                                    Layout.alignment: Qt.AlignVCenter
+                                    Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter
                                     spacing: Math.max(2, Math.min(6, itemCard.height * 0.045))
 
                                     Text {
@@ -291,7 +286,6 @@ Item {
             }
         }
 
-        // Panoul drept: Loader dinamic pentru modulul resursei selectate
         Loader {
             id: detailLoader
             Layout.fillWidth: true; Layout.fillHeight: true

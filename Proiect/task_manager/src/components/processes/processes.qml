@@ -1,6 +1,9 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+
+import task_manager
+
 import "../../"
 
 Item {
@@ -8,277 +11,13 @@ Item {
     implicitWidth: Window.width + Theme.sp32
     implicitHeight: 984 
 
-    // Poate fi legată la checkbox-ul "Group by type" din Main.qml
     property bool groupByType: true
+    property int refreshIntervalMs: Processes.refresh_speed_ms()
 
     property var summaryMetrics: [
         { key: "cpu",     total: "25.4%", label: "CPU %",          color: Theme.cpuColor },
         { key: "ram",     total: "4,030", label: Window.width > 1460 ? "RAM (MB)" : "RAM", color: Theme.ramColor },
         { key: "network", total: "2.40",  label: Window.width > 1460 ? "Network (Mb/s)" : "Network", color: Theme.networkColor }
-    ]
-
-    property var processGroups: [
-        {
-            title: "Apps",
-            processes: [
-                {
-                    pid: 1024,
-                    appName: "Web Browser",
-                    path: "/usr/lib/web-browser/browser",
-                    processName: "browser",
-                    description: "Main browser process",
-                    iconKind: "browser",
-                    iconColor: "#622eff",
-                    iconSource: "",
-                    expanded: true,
-                    cpu: "8.4",     cpuRatio: 0.84,
-                    ram: "1,248.0", ramRatio: 0.89,
-                    net: "1.26",    netRatio: 0.84,
-                    children: [
-                        {
-                            pid: 1025,
-                            appName: "Web Browser",
-                            path: "/usr/lib/web-browser/browser",
-                            processName: "browser",
-                            description: "Renderer",
-                            iconKind: "browser",
-                            iconColor: "#622eff",
-                            iconSource: "",
-                            cpu: "3.2",   cpuRatio: 0.32,
-                            ram: "416.5", ramRatio: 0.30,
-                            net: "0.18",  netRatio: 0.12
-                        },
-                        {
-                            pid: 1026,
-                            appName: "Web Browser",
-                            path: "/usr/lib/web-browser/browser",
-                            processName: "browser",
-                            description: "GPU process",
-                            iconKind: "browser",
-                            iconColor: "#622eff",
-                            iconSource: "",
-                            cpu: "1.1",   cpuRatio: 0.11,
-                            ram: "186.0", ramRatio: 0.13,
-                            net: "0.00",  netRatio: 0.0
-                        }
-                    ]
-                },
-                {
-                    pid: 2048,
-                    appName: "Code Editor",
-                    path: "/opt/code-editor/code",
-                    processName: "code",
-                    description: "Workspace",
-                    iconKind: "code",
-                    iconColor: "#2b6cb0",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "5.8",   cpuRatio: 0.58,
-                    ram: "934.2", ramRatio: 0.67,
-                    net: "0.24",  netRatio: 0.16,
-                    children: [
-                        {
-                            pid: 2049,
-                            appName: "Code Editor",
-                            path: "/opt/code-editor/code",
-                            processName: "code",
-                            description: "Extension Host",
-                            iconKind: "code",
-                            iconColor: "#2b6cb0",
-                            iconSource: "",
-                            cpu: "1.4",   cpuRatio: 0.14,
-                            ram: "210.0", ramRatio: 0.15,
-                            net: "0.04",  netRatio: 0.03
-                        }
-                    ]
-                },
-                {
-                    pid: 3010,
-                    appName: "File Manager",
-                    path: "/usr/bin/files",
-                    processName: "files",
-                    description: "Desktop file browser",
-                    iconKind: "folder",
-                    iconColor: "#b76e22",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "0.4",   cpuRatio: 0.04,
-                    ram: "152.8", ramRatio: 0.11,
-                    net: "0.00",  netRatio: 0.0,
-                    children: []
-                },
-                {
-                    pid: 3022,
-                    appName: "Terminal",
-                    path: "/usr/bin/terminal",
-                    processName: "terminal",
-                    description: "Shell session",
-                    iconKind: "terminal",
-                    iconColor: "#2d3748",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "0.2",  cpuRatio: 0.02,
-                    ram: "64.3", ramRatio: 0.05,
-                    net: "0.00", netRatio: 0.0,
-                    children: []
-                },
-                {
-                    pid: 3045,
-                    appName: "Music Player",
-                    path: "/opt/music-player/player",
-                    processName: "player",
-                    description: "Audio playback",
-                    iconKind: "music",
-                    iconColor: "#b8326a",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "1.2",   cpuRatio: 0.12,
-                    ram: "236.7", ramRatio: 0.17,
-                    net: "0.48",  netRatio: 0.32,
-                    children: []
-                },
-                {
-                    pid: 3060,
-                    appName: "Text Editor",
-                    path: "/usr/bin/text-editor",
-                    processName: "text-editor",
-                    description: "Document editing",
-                    iconKind: "code",
-                    iconColor: "#2b6cb0",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "0.3",  cpuRatio: 0.03,
-                    ram: "78.4", ramRatio: 0.06,
-                    net: "0.00", netRatio: 0.0,
-                    children: []
-                },
-                {
-                    pid: 3088,
-                    appName: "Image Viewer",
-                    path: "/usr/bin/image-viewer",
-                    processName: "image-viewer",
-                    description: "Image preview",
-                    iconKind: "image",
-                    iconColor: "#394867",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "0.5",   cpuRatio: 0.05,
-                    ram: "126.5", ramRatio: 0.09,
-                    net: "0.04",  netRatio: 0.03,
-                    children: []
-                }
-            ]
-        },
-        {
-            title: "Background processes",
-            processes: [
-                {
-                    pid: 4001,
-                    appName: "Desktop Shell",
-                    path: "/usr/bin/desktop-shell",
-                    processName: "desktop-shell",
-                    description: "Window compositor",
-                    iconKind: "image",
-                    iconColor: "#394867",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "2.6",   cpuRatio: 0.26,
-                    ram: "342.1", ramRatio: 0.24,
-                    net: "0.00",  netRatio: 0.0,
-                    children: []
-                },
-                {
-                    pid: 4012,
-                    appName: "Network Service",
-                    path: "/usr/sbin/networkd",
-                    processName: "networkd",
-                    description: "Connection manager",
-                    iconKind: "network",
-                    iconColor: "#1d6f72",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "0.2",  cpuRatio: 0.02,
-                    ram: "52.4", ramRatio: 0.04,
-                    net: "0.12", netRatio: 0.08,
-                    children: []
-                },
-                {
-                    pid: 4025,
-                    appName: "Audio Service",
-                    path: "/usr/bin/pipewire",
-                    processName: "pipewire",
-                    description: "Audio server",
-                    iconKind: "audio",
-                    iconColor: "#5a3e99",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "0.7",  cpuRatio: 0.07,
-                    ram: "47.6", ramRatio: 0.03,
-                    net: "0.00", netRatio: 0.0,
-                    children: []
-                },
-                {
-                    pid: 4033,
-                    appName: "System Journal",
-                    path: "/usr/lib/systemd/systemd-journald",
-                    processName: "systemd-journald",
-                    description: "System logging",
-                    iconKind: "service",
-                    iconColor: "#394867",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "0.1",  cpuRatio: 0.01,
-                    ram: "28.5", ramRatio: 0.02,
-                    net: "0.00", netRatio: 0.0,
-                    children: []
-                },
-                {
-                    pid: 4041,
-                    appName: "Print Service",
-                    path: "/usr/sbin/cupsd",
-                    processName: "cupsd",
-                    description: "Print queue",
-                    iconKind: "service",
-                    iconColor: "#394867",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "0.1",  cpuRatio: 0.01,
-                    ram: "24.0", ramRatio: 0.02,
-                    net: "0.00", netRatio: 0.0,
-                    children: []
-                },
-                {
-                    pid: 4050,
-                    appName: "Bluetooth Service",
-                    path: "/usr/lib/bluetooth/bluetoothd",
-                    processName: "bluetoothd",
-                    description: "Device connections",
-                    iconKind: "audio",
-                    iconColor: "#5a3e99",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "0.2",  cpuRatio: 0.02,
-                    ram: "33.6", ramRatio: 0.02,
-                    net: "0.00", netRatio: 0.0,
-                    children: []
-                },
-                {
-                    pid: 4064,
-                    appName: "Update Service",
-                    path: "/usr/lib/packagekitd",
-                    processName: "packagekitd",
-                    description: "Package updates",
-                    iconKind: "service",
-                    iconColor: "#394867",
-                    iconSource: "",
-                    expanded: false,
-                    cpu: "0.4",  cpuRatio: 0.04,
-                    ram: "58.2", ramRatio: 0.04,
-                    net: "0.08", netRatio: 0.05,
-                    children: []
-                }
-            ]
-        }
     ]
 
     // Semnale pentru acțiunile din meniul click-dreapta (conectabile la Rust)
@@ -287,16 +26,16 @@ Item {
     signal searchOnlineRequested(string appName)
     signal propertiesRequested(string executablePath)
 
-    // Calculează numărul total de rânduri vizibile (părinți + copii expandați)
+    // Numărul total de rânduri vizibile (părinți + copii expandați)
     readonly property int visibleEntriesCount: {
         var total = 0
         for (var g = 0; g < processGroups.length; g++) {
             var procs = processGroups[g].processes
+
             for (var p = 0; p < procs.length; p++) {
                 total += 1
-                if (procs[p].expanded && procs[p].children) {
+                if (procs[p].expanded && procs[p].children) 
                     total += procs[p].children.length
-                }
             }
         }
         return total
@@ -304,22 +43,20 @@ Item {
 
     // Listă grupată sau plată în funcție de checkbox-ul "Group by type"
     readonly property var effectiveGroups: {
-        if (groupByType)
-            return processGroups
+        if (groupByType) return processGroups
         var flat = []
         for (var g = 0; g < processGroups.length; g++) {
-            for (var p = 0; p < processGroups[g].processes.length; p++) {
+            for (var p = 0; p < processGroups[g].processes.length; p++) 
                 flat.push(processGroups[g].processes[p])
-            }
         }
         return [{ title: "", processes: flat }]
     }
 
     function toggleProcessExpanded(groupIdx, procIdx) {
         var copy = JSON.parse(JSON.stringify(processGroups))
-        if (groupByType) {
+        if (groupByType)
             copy[groupIdx].processes[procIdx].expanded = !copy[groupIdx].processes[procIdx].expanded
-        } else {
+        else {
             var cursor = 0
             for (var g = 0; g < copy.length; g++) {
                 for (var p = 0; p < copy[g].processes.length; p++) {
@@ -342,6 +79,23 @@ Item {
             { value: proc.net, ratio: proc.netRatio, color: Theme.networkColor }
         ]
     }
+
+
+    function applyProcessesJson(jsonStr) {
+        if (!jsonStr) return
+
+        root.processGroups = JSON.parse(jsonStr)
+    }
+
+
+    Timer {
+        interval: root.refreshIntervalMs
+        running: root.refreshIntervalMs > 0 && root.visible
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: root.applyProcessesJson(Processes.refresh_processes())
+    }
+
 
     // Meniu click-dreapta pe proces
     property var contextProcess: null
@@ -391,47 +145,37 @@ Item {
         }
     }
 
-    // =========================================================================
     // 2. CONȚINUTUL PAGINII PROCESSES (fără barele de sus din Main.qml)
-    // =========================================================================
     Rectangle {
         id: processMonitorCard
         anchors.fill: parent
-        anchors.topMargin: Theme.sp4
-        anchors.leftMargin: Theme.sp8
-        anchors.rightMargin: Theme.sp8
-        anchors.bottomMargin: 21
+        anchors.topMargin: Theme.sp4; anchors.leftMargin: Theme.sp8
+        anchors.rightMargin: Theme.sp8; anchors.bottomMargin: 21
         radius: Theme.sp4
         color: Theme.surfaceBackground
-        border.width: 1
-        border.color: Theme.cardBorder
+        border.width: 1; border.color: Theme.cardBorder
         clip: true
 
         ColumnLayout {
             anchors.fill: parent
             spacing: 0
 
-            // -----------------------------------------------------------------
-            // A. Antetul tabelului cu totalurile CPU / RAM / Network (90px)
-            // -----------------------------------------------------------------
+            // A. Antetul tabelului 
             Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 48
+                Layout.fillWidth: true; Layout.preferredHeight: 56
                 color: Theme.tableHeaderBg
 
                 RowLayout {
                     anchors.fill: parent
-                    anchors.topMargin: -8
-                    anchors.leftMargin: Theme.sp4
-                    anchors.rightMargin: Theme.sp4
+                    anchors.topMargin: -4
+                    anchors.leftMargin: Theme.sp4; anchors.rightMargin: Theme.sp4
                     spacing: Theme.sp4
 
                     Item { Layout.preferredWidth: 40; Layout.fillHeight: true }
                     Item { Layout.preferredWidth: 24; Layout.fillHeight: true }
 
                     Text {
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 142
+                        Layout.fillWidth: true; Layout.preferredWidth: 142
                         text: "App name"
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.fsBase
@@ -440,8 +184,7 @@ Item {
                     }
 
                     Text {
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 255
+                        Layout.fillWidth: true; Layout.preferredWidth: 255
                         text: "Path"
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.fsBase
@@ -450,8 +193,7 @@ Item {
                     }
 
                     Text {
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 143
+                        Layout.fillWidth: true; Layout.preferredWidth: 143
                         text: "Process name"
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.fsBase
@@ -460,8 +202,7 @@ Item {
                     }
 
                     Text {
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 158
+                        Layout.fillWidth: true; Layout.preferredWidth: 158
                         text: "Description"
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.fsBase
@@ -475,9 +216,8 @@ Item {
                             required property var modelData
                             required property int index
 
-                            Layout.fillWidth: true
+                            Layout.fillWidth: true; Layout.preferredHeight: 60
                             Layout.preferredWidth: index === 0 ? 81 : (index === 1 ? 94 : 97)
-                            Layout.preferredHeight: 60
 
                             Column {
                                 anchors.right: parent.right
@@ -499,8 +239,7 @@ Item {
 
                                     Rectangle {
                                         anchors.verticalCenter: parent.verticalCenter
-                                        width: 6
-                                        height: 6
+                                        width: 6; height: 6
                                         radius: 3
                                         color: modelData.color
                                     }
@@ -519,15 +258,11 @@ Item {
                 }
             }
 
-            // -----------------------------------------------------------------
-            // B. Corpul tabelului (Groups + Parent Rows + Child Rows)
-            // -----------------------------------------------------------------
+            // B. Corpul tabelului
             Flickable {
                 id: tableFlickable
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                contentWidth: width
-                contentHeight: tableColumn.implicitHeight
+                Layout.fillWidth: true; Layout.fillHeight: true
+                contentWidth: width; contentHeight: tableColumn.implicitHeight
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
 
@@ -554,21 +289,18 @@ Item {
                             // Header-ul grupului ("Apps 7" / "Background processes 7")
                             Rectangle {
                                 visible: root.groupByType && groupDelegate.modelData.title !== ""
-                                width: parent.width
-                                height: 36
+                                width: parent.width; height: 36
                                 color: Theme.groupHeaderBg
 
                                 Rectangle {
                                     anchors.top: parent.top
-                                    width: parent.width
-                                    height: 1
+                                    width: parent.width; height: 1
                                     color: Theme.rowDivider
                                 }
 
                                 Row {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    anchors.left: parent.left
-                                    anchors.leftMargin: 24
+                                    anchors.left: parent.left; anchors.leftMargin: 24
                                     spacing: 12
 
                                     Text {
@@ -582,7 +314,7 @@ Item {
 
                                     Text {
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: groupDelegate.modelData.processes.length
+                                        text: groupDelegate.modelData.processes ? groupDelegate.modelData.processes.length : 0
                                         font.family: Theme.fontSans
                                         font.pixelSize: 14
                                         font.weight: Font.Normal
@@ -599,7 +331,7 @@ Item {
                                     required property var modelData
                                     required property int index
                                     readonly property int procIndex: index
-                                    readonly property bool hasChildren: modelData.children && modelData.children.length > 0
+                                    readonly property bool hasChildren: Boolean(modelData.children && modelData.children.length > 0)
 
                                     width: groupDelegate.width
                                     spacing: 0
@@ -609,7 +341,7 @@ Item {
                                         processItem: procBlock.modelData
                                         isChild: false
                                         hasChildren: procBlock.hasChildren
-                                        isExpanded: procBlock.modelData.expanded
+                                        isExpanded: Boolean(procBlock.modelData.expanded)
                                         rowIndex: procBlock.procIndex
                                         onToggleExpand: root.toggleProcessExpanded(groupDelegate.groupIndex, procBlock.procIndex)
                                         onRightClicked: (item) => {
@@ -620,11 +352,11 @@ Item {
 
                                     Repeater {
                                         model: (procBlock.hasChildren && procBlock.modelData.expanded)
-                                               ? procBlock.modelData.children
-                                               : []
+                                               ? procBlock.modelData.children : []
                                         delegate: ProcessRow {
                                             required property var modelData
                                             required property int index
+
                                             width: procBlock.width
                                             processItem: modelData
                                             isChild: true
@@ -644,27 +376,22 @@ Item {
                 }
             }
 
-            // -----------------------------------------------------------------
-            // C. Footer ("16 entries shown") (height: 49)
-            // -----------------------------------------------------------------
+            // C. Footer
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 49
+                Layout.preferredHeight: 48
                 radius: Theme.sp4
                 color: Theme.surfaceBackground
 
                 Rectangle {
                     anchors.top: parent.top
-                    width: parent.width
-                    height: 1
+                    width: parent.width; height: 1
                     color: Theme.rowDivider
                 }
 
                 Text {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 24
-                    anchors.top: parent.top
-                    anchors.topMargin: Theme.sp4
+                    anchors.left: parent.left; anchors.leftMargin: 24
+                    anchors.top: parent.top; anchors.topMargin: Theme.sp4
                     text: root.visibleEntriesCount + " entries shown"
                     font.family: Theme.fontSans
                     font.pixelSize: Theme.fsSmall
@@ -675,9 +402,9 @@ Item {
         }
     }
 
-    // =========================================================================
+
     // 3. COMPONENTE INTERNE REUTILIZABILE
-    // =========================================================================
+
     component ProcessRow: Rectangle {
         id: rowRoot
         property var processItem
@@ -700,8 +427,7 @@ Item {
 
         Rectangle {
             anchors.top: parent.top
-            width: parent.width
-            height: 1
+            width: parent.width; height: 1
             color: Theme.rowDivider
         }
 
@@ -712,20 +438,17 @@ Item {
             hoverEnabled: true
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             onClicked: (mouse) => {
-                if (mouse.button === Qt.RightButton) 
-                    rowRoot.rightClicked(rowRoot.processItem)
+                if (mouse.button === Qt.RightButton) rowRoot.rightClicked(rowRoot.processItem)
             }
         }
 
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: Theme.sp4
-            anchors.rightMargin: Theme.sp4
+            anchors.leftMargin: Theme.sp4; anchors.rightMargin: Theme.sp4
             spacing: Theme.sp4
 
             Item {
-                Layout.preferredWidth: Theme.sp8
-                Layout.fillHeight: true
+                Layout.preferredWidth: Theme.sp8; Layout.fillHeight: true
 
                 Rectangle {
                     visible: !rowRoot.isChild && rowRoot.hasChildren
@@ -736,8 +459,7 @@ Item {
 
                     Canvas {
                         anchors.centerIn: parent
-                        width: 14
-                        height: 14
+                        width: 14; height: 14
                         opacity: Theme.levelRowChevron
                         rotation: rowRoot.isExpanded ? 0 : -90
                         Behavior on rotation { NumberAnimation { duration: 120 } }
@@ -769,18 +491,14 @@ Item {
                     anchors.fill: parent
 
                     Rectangle {
-                        x: 19
-                        y: 0
-                        width: 1
-                        height: parent.height
+                        x: 19; y: 0
+                        width: 1; height: parent.height
                         color: Theme.accentHover
                         opacity: Theme.levelTreeGuide
                     }
                     Rectangle {
-                        x: 19
-                        y: 21
-                        width: 11
-                        height: 1
+                        x: 19; y: 21
+                        width: 11; height: 1
                         color: Theme.accentHover
                         opacity: Theme.levelTreeGuide
                     }
@@ -788,8 +506,7 @@ Item {
             }
 
             AppIconBadge {
-                Layout.preferredWidth: 24
-                Layout.preferredHeight: 24
+                Layout.preferredWidth: 24; Layout.preferredHeight: 24
                 opacity: rowRoot.isChild ? Theme.levelChildIcon : 1.0
                 iconSource: rowRoot.processItem.iconSource
                 iconKind: rowRoot.processItem.iconKind
@@ -797,8 +514,7 @@ Item {
             }
 
             Text {
-                Layout.fillWidth: true
-                Layout.preferredWidth: 142
+                Layout.fillWidth: true; Layout.preferredWidth: 142
                 text: rowRoot.processItem.appName
                 elide: Text.ElideRight
                 font.family: Theme.fontSans
@@ -808,8 +524,7 @@ Item {
             }
 
             Text {
-                Layout.fillWidth: true
-                Layout.preferredWidth: 255
+                Layout.fillWidth: true; Layout.preferredWidth: 255
                 text: rowRoot.processItem.path
                 elide: Text.ElideMiddle
                 opacity: Theme.levelPathText
@@ -820,8 +535,7 @@ Item {
             }
 
             Text {
-                Layout.fillWidth: true
-                Layout.preferredWidth: 143
+                Layout.fillWidth: true; Layout.preferredWidth: 143
                 text: rowRoot.processItem.processName
                 elide: Text.ElideRight
                 font.family: Theme.fontMono
@@ -831,8 +545,7 @@ Item {
             }
 
             Text {
-                Layout.fillWidth: true
-                Layout.preferredWidth: 158
+                Layout.fillWidth: true; Layout.preferredWidth: 158
                 text: rowRoot.processItem.description
                 elide: Text.ElideRight
                 font.family: Theme.fontSans
@@ -843,13 +556,13 @@ Item {
 
             Repeater {
                 model: root.buildRowMetrics(rowRoot.processItem)
+
                 delegate: Item {
                     required property var modelData
                     required property int index
 
-                    Layout.fillWidth: true
+                    Layout.fillWidth: true; Layout.preferredHeight: 30
                     Layout.preferredWidth: index === 0 ? 81 : (index === 1 ? 94 : 97)
-                    Layout.preferredHeight: 30
 
                     Item {
                         anchors.right: parent.right
@@ -859,10 +572,8 @@ Item {
 
                         Rectangle {
                             visible: rowRoot.hasBar
-                            x: 8
-                            y: 13
-                            width: 50
-                            height: 4
+                            x: 8; y: 13
+                            width: 50; height: 4
                             radius: 2
                             color: modelData.color
                             opacity: Theme.levelMeterTrack
@@ -870,14 +581,12 @@ Item {
 
                         Rectangle {
                             visible: rowRoot.hasBar
-                            x: 8
-                            y: 13
+                            x: 8; y: 13
                             height: 4
                             radius: 2
                             color: modelData.color
-                            width: modelData.ratio <= 0
-                                   ? 0
-                                   : Math.max(3, Math.min(50, Math.round(50 * modelData.ratio)))
+                            width: (modelData.ratio <= 0) ? 0
+                                : Math.max(3, Math.min(50, Math.round(50 * modelData.ratio)))
                         }
 
                         Text {
@@ -903,8 +612,7 @@ Item {
         property string iconKind: "service"
         property color badgeColor: "#394867"
 
-        width: 24
-        height: 24
+        width: 24; height: 24
         radius: 5
         color: badgeColor
         clip: true
@@ -925,17 +633,18 @@ Item {
             font.family: Theme.fontMono
             font.pixelSize: 11
             font.weight: Font.Bold
+
             text: {
                 switch (badge.iconKind) {
-                case "browser":  return "🌐"
-                case "code":     return "<>"
-                case "folder":   return "📁"
-                case "terminal": return ">_"
-                case "music":    return "♪"
-                case "image":    return "▣"
-                case "network":  return "◈"
-                case "audio":    return "ılı"
-                default:         return "⚙"
+                    case "browser":  return "🌐"
+                    case "code":     return "<>"
+                    case "folder":   return "📁"
+                    case "terminal": return ">_"
+                    case "music":    return "♪"
+                    case "image":    return "▣"
+                    case "network":  return "◈"
+                    case "audio":    return "ılı"
+                    default:         return "⚙"
                 }
             }
         }
