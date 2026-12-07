@@ -18,6 +18,9 @@ ApplicationWindow {
     property string updateSpeed: "Medium"
     property bool groupByType: true
 
+    readonly property bool isDarkTheme: Qt.styleHints.colorScheme === Qt.Dark
+    onIsDarkThemeChanged: AppState.init_window_icon(isDarkTheme)
+
     readonly property var tabNames: ["Processes", "Performance", "Startup"]
     readonly property var updateSpeedOptions: ["High", "Medium", "Low", "Paused"]
 
@@ -58,6 +61,8 @@ ApplicationWindow {
 
 
     Component.onCompleted: {
+        AppState.init_window_icon(isDarkTheme)
+
         var savedDefault = AppState.default_tab()
         if (savedDefault >= 0 && savedDefault < tabNames.length) {
             currentTabIndex = savedDefault
@@ -65,7 +70,6 @@ ApplicationWindow {
         }
         AppState.set_active_tab(currentTabIndex)
     }
-
 
     ColumnLayout {
         anchors.fill: parent
