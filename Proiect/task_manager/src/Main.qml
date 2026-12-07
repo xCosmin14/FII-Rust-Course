@@ -24,6 +24,16 @@ ApplicationWindow {
     readonly property var tabNames: ["Processes", "Performance", "Startup"]
     readonly property var updateSpeedOptions: ["High", "Medium", "Low", "Paused"]
 
+    function speedLabelFromMs(ms) {
+        switch (ms) {
+            case 400:  return "High"
+            case 1000: return "Medium"
+            case 3000: return "Low"
+            case 0:    return "Paused"
+            default:   return "Medium"
+        }
+    }
+
 
     Shortcut {
         sequence: "1"
@@ -69,6 +79,14 @@ ApplicationWindow {
             defaultTab = tabNames[savedDefault]
         }
         AppState.set_active_tab(currentTabIndex)
+
+        var savedMs = AppState.refresh_speed_ms()
+        updateSpeed = speedLabelFromMs(savedMs)
+        Processes.set_refresh_speed(updateSpeed)
+        if (processesLoader.item) 
+            processesLoader.item.refreshIntervalMs = savedMs
+        
+        groupByType = AppState.group_by_type()
     }
 
     ColumnLayout {
@@ -115,13 +133,13 @@ ApplicationWindow {
                         currentValue: appWindow.defaultTab
                         onSelected: (val) => {
                             appWindow.defaultTab = val
-
                             var idx = appWindow.tabNames.indexOf(val)
                             if (idx >= 0) AppState.set_default_tab(idx)
                         }
                     }
                 }
 
+                // Update speed
                 RowLayout {
                     spacing: Theme.sp4
                     Text {
@@ -137,7 +155,9 @@ ApplicationWindow {
                         onSelected: (val) => {
                             appWindow.updateSpeed = val
                             Processes.set_refresh_speed(val)
-                            if (processesLoader.item) processesLoader.item.refreshIntervalMs = Processes.refresh_speed_ms()
+                            var ms = Processes.refresh_speed_ms()
+                            AppState.set_refresh_speed_ms(ms)
+                            if (processesLoader.item) processesLoader.item.refreshIntervalMs = ms
                         }
                     }
                 }
@@ -145,8 +165,8 @@ ApplicationWindow {
                 // Group by type
                 RowLayout {
                     visible: appWindow.currentTabIndex !== 1
-
                     spacing: Theme.sp4
+
                     Text {
                         text: "Group by type"
                         font.family: Theme.fontSans
@@ -182,7 +202,10 @@ ApplicationWindow {
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: appWindow.groupByType = !appWindow.groupByType
+                            onClicked: {
+                                appWindow.groupByType = !appWindow.groupByType
+                                AppState.set_group_by_type(appWindow.groupByType)
+                            }
                         }
                     }
                 }

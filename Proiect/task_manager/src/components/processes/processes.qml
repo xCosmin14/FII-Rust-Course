@@ -11,8 +11,9 @@ Item {
     implicitWidth: Window.width + Theme.sp32
     implicitHeight: 984 
 
-    property bool groupByType: true
+    property bool groupByType: AppState.settings.group_by_type
     property int refreshIntervalMs: Processes.refresh_speed_ms()
+    property var processGroups: []
 
     property var summaryMetrics: [
         { key: "cpu",     total: "25.4%", label: "CPU %",          color: Theme.cpuColor },
@@ -20,13 +21,11 @@ Item {
         { key: "network", total: "2.40",  label: Window.width > 1460 ? "Network (Mb/s)" : "Network", color: Theme.networkColor }
     ]
 
-    // Semnale pentru acțiunile din meniul click-dreapta (conectabile la Rust)
     signal endTaskRequested(int pid)
     signal openFileLocationRequested(string executablePath)
     signal searchOnlineRequested(string appName)
     signal propertiesRequested(string executablePath)
 
-    // Numărul total de rânduri vizibile (părinți + copii expandați)
     readonly property int visibleEntriesCount: {
         var total = 0
         for (var g = 0; g < processGroups.length; g++) {
@@ -97,7 +96,6 @@ Item {
     }
 
 
-    // Meniu click-dreapta pe proces
     property var contextProcess: null
     Menu {
         id: processContextMenu
@@ -145,7 +143,6 @@ Item {
         }
     }
 
-    // 2. CONȚINUTUL PAGINII PROCESSES (fără barele de sus din Main.qml)
     Rectangle {
         id: processMonitorCard
         anchors.fill: parent
@@ -160,7 +157,7 @@ Item {
             anchors.fill: parent
             spacing: 0
 
-            // A. Antetul tabelului 
+            // Antetul tabelului 
             Rectangle {
                 Layout.fillWidth: true; Layout.preferredHeight: 56
                 color: Theme.tableHeaderBg
@@ -258,7 +255,7 @@ Item {
                 }
             }
 
-            // B. Corpul tabelului
+            // Corpul tabelului
             Flickable {
                 id: tableFlickable
                 Layout.fillWidth: true; Layout.fillHeight: true
@@ -286,7 +283,7 @@ Item {
                             width: tableColumn.width
                             spacing: 0
 
-                            // Header-ul grupului ("Apps 7" / "Background processes 7")
+                            // Header-ul grupului 
                             Rectangle {
                                 visible: root.groupByType && groupDelegate.modelData.title !== ""
                                 width: parent.width; height: 36
@@ -378,8 +375,7 @@ Item {
 
             // C. Footer
             Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 48
+                Layout.fillWidth: true; Layout.preferredHeight: 48
                 radius: Theme.sp4
                 color: Theme.surfaceBackground
 

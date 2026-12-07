@@ -1,4 +1,6 @@
 use qtbridge::{include_bytes_qml, qobject, QApp};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -9,10 +11,83 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[path = "components/processes/processes.rs"]
 mod processes;
 
-#[derive(Default)]
+#[derive(Clone, Deserialize, Serialize)]
+struct Settings {
+    default_tab: u8,
+    refresh_speed_ms: u16,
+    group_by_type: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            default_tab: 0,
+            refresh_speed_ms: 1000,
+            group_by_type: true,
+        }
+    }
+}
+
+fn settings_file_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("Rs-Manager");
+
+    let _ = std::fs::create_dir_all(&base);
+    base.join("settings.json")
+}
+
+fn read_settings() -> Settings {
+    let path = settings_file_path();
+
+    let content = match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => text,
+
+        Ok(_) => {
+            let defaults = Settings::default();
+            save_settings(&defaults);
+            return defaults;
+        }
+
+        Err(_) => {
+            let defaults = Settings::default();
+            save_settings(&defaults);
+            return defaults;
+        }
+    };
+
+    match serde_json::from_str::<Settings>(&content) {
+        Ok(settings) => settings,
+        Err(_) => {
+            let defaults = Settings::default();
+            save_settings(&defaults);
+            defaults
+        }
+    }
+}
+
+fn save_settings(settings: &Settings) {
+    let path = settings_file_path();
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
 pub struct AppState {
     active_tab: u8,
-    default_tab: u8
+    settings: Settings,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let settings = read_settings();
+
+        Self {
+            active_tab: settings.default_tab,
+            settings,
+        }
+    }
 }
 
 #[qobject(Singleton)]
@@ -35,15 +110,37 @@ impl AppState {
 
     #[qslot]
     fn set_default_tab(&mut self, index: u8) {
-        self.default_tab = index;
+        self.settings.default_tab = index;
+        save_settings(&self.settings);
     }
 
     #[qslot]
     fn default_tab(&self) -> u8 {
-        self.default_tab
+        self.settings.default_tab
+    }
+
+    #[qslot]
+    fn set_refresh_speed_ms(&mut self, ms: u16) {
+        self.settings.refresh_speed_ms = ms;
+        save_settings(&self.settings);
+    }
+
+    #[qslot]
+    fn refresh_speed_ms(&self) -> u16 {
+        self.settings.refresh_speed_ms
+    }
+
+    #[qslot]
+    fn set_group_by_type(&mut self, enabled: bool) {
+        self.settings.group_by_type = enabled;
+        save_settings(&self.settings);
+    }
+
+    #[qslot]
+    fn group_by_type(&self) -> bool {
+        self.settings.group_by_type
     }
 }
-
 
 #[cfg(target_os = "windows")]
 fn apply_windows_app_icon(is_dark: bool) {
@@ -54,8 +151,10 @@ fn apply_windows_app_icon(is_dark: bool) {
         let hicon_big = LoadImageW(hinstance, icon_id, IMAGE_ICON, 32, 32, LR_SHARED);
         let hicon_small = LoadImageW(
             hinstance,
-            icon_id, IMAGE_ICON,
-            16, 16,
+            icon_id,
+            IMAGE_ICON,
+            16,
+            16,
             LR_DEFAULTSIZE | LR_SHARED,
         );
 
@@ -76,13 +175,11 @@ fn apply_windows_app_icon(is_dark: bool) {
     }
 }
 
-
 fn main() {
     include_bytes_qml!("Theme.qml", "app");
     include_bytes_qml!("qmldir", "app");
     include_bytes_qml!("Main.qml", "app");
     include_bytes_qml!("components", "app");
-
 
     QApp::new()
         .register::<AppState>()
