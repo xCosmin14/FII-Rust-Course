@@ -8,40 +8,43 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
 use windows::core::{PCWSTR, PWSTR, Result};
 
-use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-    GetSystemTimes, 
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, FILETIME, ERROR_NO_MORE_FILES};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE, S_FALSE, S_OK,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, 
-    PROCESSENTRY32W, TH32CS_SNAPPROCESS
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
+    PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
-    FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES
+    FILE_FLAGS_AND_ATTRIBUTES,
 };
 
 use windows::Win32::UI::Shell::{
-    SHFILEINFOW, SHGetFileInfoW, 
-    SHGFI_ICON, SHGFI_LARGEICON
+    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, HICON};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
-use windows::Win32::Graphics::Gdi::{GetObjectW, GetDIBits, CreateCompatibleDC, DeleteDC, DeleteObject, 
-    BITMAP, BITMAPINFO, BITMAPINFOHEADER, 
-    BI_RGB, DIB_RGB_COLORS
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessError {
     code: u8,
-    message: String
+    message: String,
 }
 /*Coduri
     1 - nu se pot afla global system times
@@ -72,16 +75,17 @@ const CREATION_TIME_UNKNOWN: u64 = u64::MAX;
 #[derive(Debug)]
 pub struct CachedProcess {
     pub pid: u32, pub parent_pid: u32,
-    
+
     pub group: String,
     pub app_name: String,
     pub path: String,
     pub process_name: String,
     pub description: String,
     pub icon_source: String,
-    
+
     pub creation_time: u64,
-    pub prev_kernel_time: u64, pub prev_user_time: u64,
+    pub prev_kernel_time: u64,
+    pub prev_user_time: u64, pub prev_system_time: u64,
 
     pub cpu: f32, pub cpu_ratio: f32,
     pub ram_mb: f32, pub ram_ratio: f32,
@@ -92,42 +96,53 @@ impl Default for CachedProcess {
     fn default() -> Self {
         Self {
             pid: u32::MAX, parent_pid: 0,
-            
+
             group: String::from("Background"),
             app_name: String::from(""),
             path: String::from(""),
             process_name: String::from(""),
             description: String::from(""),
             icon_source: String::from(""),
-            
+
             creation_time: CREATION_TIME_UNKNOWN,
-            prev_kernel_time: 0, prev_user_time: 0,
-            
+            prev_kernel_time: 0,
+            prev_user_time: 0, prev_system_time: 0,
+
             cpu: 0.0, cpu_ratio: 0.0,
             ram_mb: 0.0, ram_ratio: 0.0,
-            net_mbps: 0.0, net_ratio: 0.0
+            net_mbps: 0.0, net_ratio: 0.0,
         }
     }
 }
 
 impl CachedProcess {
-    fn is_same_process(&self, creation_time: u64, process_name: &str) -> bool {
-        self.creation_time == creation_time && self.process_name == process_name
+    fn is_same_process(&self, times: Option<ProcessTimes>, process_name: &str) -> bool {
+        if self.process_name != process_name {
+            return false;
+        }
+        match times {
+            Some(t) => self.creation_time == t.creation,
+            None => true,
+        }
     }
 
-    fn update_cpu(&mut self, times: ProcessTimes, delta_system: u64) {
-        if delta_system > 0 { //se schimbă procesul
-            let prev_proc = self.prev_kernel_time + self.prev_user_time;
-            let curr_proc = times.kernel + times.user;
-            let delta_proc = curr_proc.saturating_sub(prev_proc);
+    fn update_cpu(&mut self, times: ProcessTimes, current_system_time: u64) {
+        if self.prev_system_time > 0 {
+            let delta_system = current_system_time.saturating_sub(self.prev_system_time);
+            if delta_system > 0 {
+                let prev_proc = self.prev_kernel_time.saturating_add(self.prev_user_time);
+                let curr_proc = times.kernel.saturating_add(times.user);
+                let delta_proc = curr_proc.saturating_sub(prev_proc);
 
-            let cpu_pct = (delta_proc as f32 / delta_system as f32) * 100.0;
-            self.cpu = cpu_pct.clamp(0.0, 100.0);
-            self.cpu_ratio = (self.cpu / 100.0).clamp(0.0, 1.0);
+                let cpu_pct = (delta_proc as f32 / delta_system as f32) * 100.0;
+                self.cpu = cpu_pct.clamp(0.0, 100.0);
+                self.cpu_ratio = (self.cpu / 100.0).clamp(0.0, 1.0);
+            }
         }
 
         self.prev_kernel_time = times.kernel;
         self.prev_user_time = times.user;
+        self.prev_system_time = current_system_time;
     }
 
     fn update_memory(&mut self, usage: MemoryUsage) {
@@ -162,9 +177,7 @@ struct MemoryUsage {
 
 
 enum RefreshSpeed {
-    High,
-    Medium,
-    Low,
+    High, Medium, Low,
     Paused,
 }
 
@@ -190,11 +203,10 @@ impl RefreshSpeed {
 }
 
 pub struct Processes {
-    cache: HashMap<u32, CachedProcess>,       
+    cache: HashMap<u32, CachedProcess>,
     exe_cache: HashMap<String, ExeMetadata>,
 
-    expanded_pids: HashSet<u32>,              
-    prev_system_time: u64,                    
+    expanded_pids: HashSet<u32>,
 
     search_filter: String,
     refresh_speed_ms: u16,
@@ -207,7 +219,6 @@ impl Default for Processes {
             cache: HashMap::new(),
             exe_cache: HashMap::new(),
             expanded_pids: HashSet::new(),
-            prev_system_time: 0,
 
             search_filter: String::new(),
             refresh_speed_ms: 1000,
@@ -248,6 +259,52 @@ impl Drop for OwnedHandle {
     }
 }
 
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct IconInfoGuard(ICONINFO);
+
+impl Drop for IconInfoGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.hbmColor.is_invalid() {
+                let _ = DeleteObject(self.0.hbmColor.into());
+            }
+            if !self.0.hbmMask.is_invalid() {
+                let _ = DeleteObject(self.0.hbmMask.into());
+            }
+        }
+    }
+}
+
+struct DcGuard(HDC);
+
+impl Drop for DcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { DeleteDC(self.0) };
+        }
+    }
+}
+
 
 fn snapshot_processes() -> Result<OwnedHandle> {
     unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map(OwnedHandle)
@@ -262,7 +319,7 @@ fn read_snapshot() -> Result<Vec<SnapshotEntry>> {
         ..Default::default()
     };
 
-    unsafe { Process32FirstW(snapshot.get(), &mut process_entry)?; }
+    unsafe { Process32FirstW(snapshot.get(), &mut process_entry)? };
 
     let mut entries = Vec::new();
     loop {
@@ -274,7 +331,7 @@ fn read_snapshot() -> Result<Vec<SnapshotEntry>> {
 
         match unsafe { Process32NextW(snapshot.get(), &mut process_entry) } {
             Ok(()) => {}
-            Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => break, // final normal de listă
+            Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
             Err(e) => return Err(e),
         }
     }
@@ -282,7 +339,7 @@ fn read_snapshot() -> Result<Vec<SnapshotEntry>> {
     Ok(entries)
 }
 
-fn read_system_time() -> u64 {
+fn read_system_time() -> Option<u64> {
     let mut global_system_idle_time = FILETIME::default();
     let mut global_system_user_time = FILETIME::default();
     let mut global_system_kernel_time = FILETIME::default();
@@ -297,10 +354,12 @@ fn read_system_time() -> u64 {
 
     if result.is_err() {
         report_error(1, String::from("Can't read global system times"));
-        return 0;
+        return None;
     }
 
-    filetime_to_u64(global_system_kernel_time) + filetime_to_u64(global_system_user_time)
+    let total = filetime_to_u64(global_system_kernel_time)
+        .saturating_add(filetime_to_u64(global_system_user_time));
+    (total > 0).then_some(total)
 }
 
 fn read_total_physical_memory() -> u64 {
@@ -327,7 +386,8 @@ fn open_process(pid: u32) -> Option<OwnedHandle> {
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
             false,
             pid,
-        ).or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
+        )
+        .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
     };
 
     handle.ok().map(OwnedHandle)
@@ -407,11 +467,184 @@ fn encode_rgba_to_png_data_url(width: u32, height: u32, rgba: &[u8]) -> Option<S
     Some(format!("data:image/png;base64,{}", BASE64.encode(&png_bytes)))
 }
 
+fn make_top_down_bgra_bmi(width: i32, height: i32) -> Option<BITMAPINFO> {
+    let neg_height = height.checked_neg()?;
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: width,  biHeight: neg_height,
+        biPlanes: 1,
+        biBitCount: 32, biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    Some(bmi)
+}
+
+unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
+    let mut raw_icon_info = ICONINFO::default();
+    GetIconInfo(hicon, &mut raw_icon_info).ok()?;
+    let icon_info = IconInfoGuard(raw_icon_info);
+
+    let is_color = !icon_info.0.hbmColor.is_invalid();
+    let target_bitmap = if is_color {
+        icon_info.0.hbmColor
+    } else if !icon_info.0.hbmMask.is_invalid() {
+        icon_info.0.hbmMask
+    } else {
+        return None;
+    };
+
+    let mut bitmap = BITMAP::default();
+    let written_size = GetObjectW(
+        target_bitmap.into(),
+        std::mem::size_of::<BITMAP>() as i32,
+        Some(std::ptr::addr_of_mut!(bitmap).cast()),
+    );
+    if written_size <= 0 {
+        return None;
+    }
+
+    let width = bitmap.bmWidth;
+    let height = if is_color {
+        bitmap.bmHeight
+    } else {
+        bitmap.bmHeight / 2
+    };
+
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+
+    let w_usize = usize::try_from(width).ok()?;
+    let h_usize = usize::try_from(height).ok()?;
+    let byte_len = w_usize.checked_mul(h_usize)?.checked_mul(4)?;
+
+    let hdc = DcGuard(CreateCompatibleDC(None));
+    if hdc.0.is_invalid() {
+        return None;
+    }
+
+    if !is_color {
+        let mask_height = height.checked_mul(2)?;
+        let mask_byte_len = byte_len.checked_mul(2)?;
+        let mut mask_bgra = vec![0u8; mask_byte_len];
+        let mut bmi = make_top_down_bgra_bmi(width, mask_height)?;
+
+        let bits = GetDIBits(
+            hdc.0,
+            icon_info.0.hbmMask,
+            0,
+            mask_height as u32,
+            Some(mask_bgra.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        if bits <= 0 {
+            return None;
+        }
+
+        let (and_mask, xor_mask) = mask_bgra.split_at(byte_len);
+        let mut rgba = vec![0u8; byte_len];
+
+        for ((dst, and_px), xor_px) in rgba
+            .chunks_exact_mut(4)
+            .zip(and_mask.chunks_exact(4))
+            .zip(xor_mask.chunks_exact(4))
+        {
+            let and_bit = and_px[0] != 0;
+            let xor_bit = xor_px[0] != 0;
+            match (and_bit, xor_bit) {
+                (false, false) => dst.copy_from_slice(&[0, 0, 0, 255]),
+                (false, true) => dst.copy_from_slice(&[255, 255, 255, 255]),
+                (true, false) => dst.copy_from_slice(&[0, 0, 0, 0]),
+                (true, true) => dst.copy_from_slice(&[0, 0, 0, 255]),
+            }
+        }
+
+        return Some((width as u32, height as u32, rgba));
+    }
+
+    let mut pixels = vec![0u8; byte_len];
+    let mut bmi = make_top_down_bgra_bmi(width, height)?;
+
+    let bits = GetDIBits(
+        hdc.0,
+        icon_info.0.hbmColor,
+        0,
+        height as u32,
+        Some(pixels.as_mut_ptr().cast()),
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+    if bits <= 0 {
+        return None;
+    }
+
+    let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+
+    let mask_pixels = if !has_alpha && !icon_info.0.hbmMask.is_invalid() {
+        let mut mask_buf = vec![0u8; byte_len];
+        let mut mask_bmi = make_top_down_bgra_bmi(width, height)?;
+        let mask_bits = GetDIBits(
+            hdc.0,
+            icon_info.0.hbmMask,
+            0,
+            height as u32,
+            Some(mask_buf.as_mut_ptr().cast()),
+            &mut mask_bmi,
+            DIB_RGB_COLORS,
+        );
+        (mask_bits > 0).then_some(mask_buf)
+    } else {
+        None
+    };
+
+    if let Some(mask) = mask_pixels {
+        for (px, mpx) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+            px.swap(0, 2); // BGRA -> RGBA
+            px[3] = if mpx[0] == 0 { 255 } else { 0 };
+        }
+    } else {
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRA -> RGBA
+            if !has_alpha {
+                px[3] = 255;
+            }
+        }
+    }
+
+    Some((width as u32, height as u32, pixels))
+}
+
+fn extract_icon_data_url(path_lpcwstr: PCWSTR) -> Option<String> {
+    let _com = ComGuard::init();
+
+    let mut file_info = SHFILEINFOW::default();
+    let res = unsafe {
+        SHGetFileInfoW(
+            path_lpcwstr,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut file_info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+
+    if res == 0 || file_info.hIcon.is_invalid() {
+        return None;
+    }
+
+    let rgba = unsafe { extract_rgba_from_hicon(file_info.hIcon) };
+    let _ = unsafe { DestroyIcon(file_info.hIcon) };
+
+    rgba.and_then(|(w, h, data)| encode_rgba_to_png_data_url(w, h, &data))
+}
+
 fn derive_name(description: &str, process_name: &str) -> String {
     let desc = description.trim();
     let is_valid = !desc.is_empty() && !desc.starts_with("TODO:");
 
-    let name = if is_valid { desc } else {process_name};
+    let name = if is_valid { desc } else { process_name };
     if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
         name[..name.len() - 4].to_string()
     } else {
@@ -433,94 +666,8 @@ fn resolve_exe_metadata(exe_cache: &mut HashMap<String, ExeMetadata>, process: &
         let path_lpcwstr = PCWSTR::from_raw(wide_path.as_ptr());
 
         process.description = extract_file_description(path_lpcwstr);
-        
-
-        let mut file_info = SHFILEINFOW::default();
-        let res = unsafe {
-            SHGetFileInfoW(
-                path_lpcwstr, 
-                FILE_FLAGS_AND_ATTRIBUTES(0) | FILE_ATTRIBUTE_NORMAL, 
-                Some(&mut file_info), std::mem::size_of::<SHFILEINFOW>() as u32, 
-                SHGFI_ICON | SHGFI_LARGEICON
-            )  
-        };
-
-        if res > 0 && !file_info.hIcon.is_invalid() {
-            let mut icon_info = ICONINFO::default();
-
-            unsafe {
-                if GetIconInfo(file_info.hIcon, &mut icon_info).is_ok() {
-                    let target_bitmap = if !icon_info.hbmColor.is_invalid() {
-                        icon_info.hbmColor
-                    } else {
-                        icon_info.hbmMask
-                    };
-
-                    let mut bitmap = BITMAP::default();
-
-                    let written_size = GetObjectW(
-                        target_bitmap.into(), std::mem::size_of::<BITMAP>() as i32, 
-                        Some(std::ptr::addr_of_mut!(bitmap).cast())
-                    );
-
-                    if written_size > 0 {
-                        let width = bitmap.bmWidth;
-                        let height = if icon_info.hbmColor.is_invalid() {
-                            bitmap.bmHeight / 2
-                        } else {
-                            bitmap.bmHeight
-                        };
-
-                        let hdc = CreateCompatibleDC(None);
-                        if !hdc.is_invalid() {
-                            let mut pixels = vec![0u8; (width*height*4) as usize];
-
-                            let mut bmi = BITMAPINFO::default();
-                            bmi.bmiHeader = BITMAPINFOHEADER { 
-                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, 
-                                biWidth: width, biHeight: -height, 
-                                biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, 
-                                ..Default::default()
-                            };
-
-                            let bits = GetDIBits(
-                                hdc, target_bitmap, 
-                                0, height as u32, 
-                                Some(pixels.as_mut_ptr().cast()), 
-                                &mut bmi, DIB_RGB_COLORS
-                            );
-
-                            if bits > 0 {
-                                // Unele iconițe vechi pe 24-bit au canalul alpha 0 peste tot
-                                let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
-                                for px in pixels.chunks_exact_mut(4) {
-                                    px.swap(0, 2); // BGRA -> RGBA
-                                    if !has_alpha {
-                                        px[3] = 255;
-                                    }
-                                }
-
-                                if let Some(data_url) = encode_rgba_to_png_data_url(
-                                    width as u32, height as u32, &pixels,
-                                ) {
-                                    process.icon_source = data_url;
-                                }
-                            }
-
-                            let _ = DeleteDC(hdc);
-                        }
-                    }
-                    if !icon_info.hbmColor.is_invalid() {
-                        let _ = DeleteObject(icon_info.hbmColor.into());
-                    }
-                    if !icon_info.hbmMask.is_invalid() {
-                        let _ = DeleteObject(icon_info.hbmMask.into());
-                    }
-                } 
-
-                let _ = DestroyIcon(file_info.hIcon);
-                
-            }
+        if let Some(data_url) = extract_icon_data_url(path_lpcwstr) {
+            process.icon_source = data_url;
         }
 
         exe_cache.insert(
@@ -538,16 +685,23 @@ fn build_cached_process(
     entry: &SnapshotEntry,
     process_handle: Option<&OwnedHandle>,
     times: Option<ProcessTimes>,
+    current_system_time: Option<u64>,
     exe_cache: &mut HashMap<String, ExeMetadata>,
     total_phys: u64,
 ) -> CachedProcess {
+    let (prev_kernel_time, prev_user_time, prev_system_time) = match (times, current_system_time) {
+        (Some(t), Some(sys)) => (t.kernel, t.user, sys),
+        _ => (0, 0, 0),
+    };
+
     let mut process_buffer = CachedProcess {
         pid: entry.pid,
         parent_pid: entry.parent_pid,
         process_name: entry.process_name.clone(),
         creation_time: times.map_or(CREATION_TIME_UNKNOWN, |t| t.creation),
-        prev_kernel_time: times.map_or(0, |t| t.kernel),
-        prev_user_time: times.map_or(0, |t| t.user),
+        prev_kernel_time,
+        prev_user_time,
+        prev_system_time,
         ..Default::default()
     };
 
@@ -578,11 +732,11 @@ fn refresh_cached_process(
     parent_pid: u32,
     process_handle: Option<&OwnedHandle>,
     times: Option<ProcessTimes>,
-    delta_system: u64,
+    current_system_time: Option<u64>,
     total_phys: u64,
 ) {
-    if let Some(times) = times {
-        cached.update_cpu(times, delta_system);
+    if let (Some(times), Some(sys_time)) = (times, current_system_time) {
+        cached.update_cpu(times, sys_time);
     }
 
     if let Some(usage) = process_handle.and_then(|h| read_memory_usage(h.get(), total_phys)) {
@@ -607,7 +761,9 @@ fn extract_file_description(path_lpcwstr: PCWSTR) -> String {
             None,
             version_info_size,
             buffer.as_mut_ptr().cast(),
-        ).is_err() {
+        )
+        .is_err()
+        {
             return String::new();
         }
 
@@ -620,7 +776,8 @@ fn extract_file_description(path_lpcwstr: PCWSTR) -> String {
             PCWSTR::from_raw(trans_query.as_ptr()),
             &mut trans_ptr,
             &mut trans_bytes,
-        ).as_bool()
+        )
+        .as_bool()
             && !trans_ptr.is_null()
             && (trans_bytes as usize) >= std::mem::size_of::<LangAndCodePage>()
         {
@@ -663,30 +820,21 @@ impl Processes {
         let current_system_time = read_system_time();
         let total_phys = read_total_physical_memory();
 
-        // 0 = interval invalid (primul tick sau `GetSystemTimes` a eșuat)
-        let delta_system = if self.prev_system_time > 0 {
-            current_system_time.saturating_sub(self.prev_system_time)
-        } else {
-            0
-        };
-
         for entry in &entries {
-            // handle-ul se închide singur la sfârșitul iterației (Drop)
             let process_handle = open_process(entry.pid);
             let times = process_handle.as_ref().and_then(|h| read_process_times(h.get()));
-            let current_creation_time = times.map_or(CREATION_TIME_UNKNOWN, |t| t.creation);
 
             if let Some(cached) = self
                 .cache
                 .get_mut(&entry.pid)
-                .filter(|c| c.is_same_process(current_creation_time, &entry.process_name))
+                .filter(|c| c.is_same_process(times, &entry.process_name))
             {
                 refresh_cached_process(
                     cached,
                     entry.parent_pid,
                     process_handle.as_ref(),
                     times,
-                    delta_system,
+                    current_system_time,
                     total_phys,
                 );
             } else {
@@ -695,6 +843,7 @@ impl Processes {
                     entry,
                     process_handle.as_ref(),
                     times,
+                    current_system_time,
                     &mut self.exe_cache,
                     total_phys,
                 );
@@ -704,8 +853,6 @@ impl Processes {
 
         self.cache.retain(|pid, _| seen_pids.contains(pid));
         self.expanded_pids.retain(|pid| seen_pids.contains(pid));
-
-        self.prev_system_time = current_system_time;
 
         // 3. Reconstruiește ierarhia părinte-copil după `parent_pid`, aplică `self.expanded_pids`
 
@@ -720,7 +867,6 @@ fn get_process_base_info(pid: u32) {
 fn get_process_refresh_info(pid: u32) {
     todo!()
 }
-
 
 
 #[qobject(Singleton)]

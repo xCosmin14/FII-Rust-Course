@@ -1,0 +1,2 @@
+Arc<Str>
+Deschide thread separat pentru colectarea proceselor
