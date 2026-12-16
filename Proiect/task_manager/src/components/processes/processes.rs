@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::os::raw::c_void;
 use std::sync::Mutex;
@@ -6,7 +7,7 @@ use qtbridge::qobject;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
-use windows::core::{PCWSTR, PWSTR, Result};
+use windows::core::{BOOL, PCWSTR, PWSTR, Result};
 
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -16,7 +17,7 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE, S_FALSE, S_OK,
+    CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, LPARAM, S_FALSE, S_OK,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
@@ -33,8 +34,13 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, EnumWindows, GetIconInfo, GetWindow, GetWindowLongW, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsWindowVisible, HICON, ICONINFO,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, GWL_EXSTYLE, GW_OWNER
+};
 
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
@@ -55,6 +61,12 @@ pub struct ProcessError {
 const MAX_ERRORS: usize = 64;
 static ERRORS: Mutex<Vec<ProcessError>> = Mutex::new(Vec::new());
 
+const INITIAL_PROCESS_CAPACITY: usize = 256;
+const INITIAL_EXE_CAPACITY: usize = 128;
+
+const GROUP_APPS: &str = "Apps";
+const GROUP_BACKGROUND: &str = "Background processes";
+
 
 fn report_error(code: u8, message: String) {
     let error = ProcessError { code, message };
@@ -74,7 +86,8 @@ const CREATION_TIME_UNKNOWN: u64 = u64::MAX;
 
 #[derive(Debug)]
 pub struct CachedProcess {
-    pub pid: u32, pub parent_pid: u32,
+    pub pid: u32,
+    pub parent_pid: u32,
 
     pub group: String,
     pub app_name: String,
@@ -85,19 +98,24 @@ pub struct CachedProcess {
 
     pub creation_time: u64,
     pub prev_kernel_time: u64,
-    pub prev_user_time: u64, pub prev_system_time: u64,
+    pub prev_user_time: u64,
+    pub prev_system_time: u64,
 
-    pub cpu: f32, pub cpu_ratio: f32,
-    pub ram_mb: f32, pub ram_ratio: f32,
-    pub net_mbps: f32, pub net_ratio: f32,
+    pub cpu: f32,
+    pub cpu_ratio: f32,
+    pub ram_mb: f32,
+    pub ram_ratio: f32,
+    pub net_mbps: f32,
+    pub net_ratio: f32,
 }
 
 impl Default for CachedProcess {
     fn default() -> Self {
         Self {
-            pid: u32::MAX, parent_pid: 0,
+            pid: u32::MAX,
+            parent_pid: 0,
 
-            group: String::from("Background"),
+            group: String::from(GROUP_BACKGROUND),
             app_name: String::from(""),
             path: String::from(""),
             process_name: String::from(""),
@@ -106,11 +124,15 @@ impl Default for CachedProcess {
 
             creation_time: CREATION_TIME_UNKNOWN,
             prev_kernel_time: 0,
-            prev_user_time: 0, prev_system_time: 0,
+            prev_user_time: 0,
+            prev_system_time: 0,
 
-            cpu: 0.0, cpu_ratio: 0.0,
-            ram_mb: 0.0, ram_ratio: 0.0,
-            net_mbps: 0.0, net_ratio: 0.0,
+            cpu: 0.0,
+            cpu_ratio: 0.0,
+            ram_mb: 0.0,
+            ram_ratio: 0.0,
+            net_mbps: 0.0,
+            net_ratio: 0.0,
         }
     }
 }
@@ -149,6 +171,27 @@ impl CachedProcess {
         self.ram_mb = usage.ram_mb;
         self.ram_ratio = usage.ram_ratio;
     }
+
+    fn update_group(&mut self, has_visible_window: bool) {
+        let target = if has_visible_window {
+            GROUP_APPS
+        } else {
+            GROUP_BACKGROUND
+        };
+
+        if self.group != target {
+            self.group.clear();
+            self.group.push_str(target);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessTreeRow {
+    pub pid: u32,
+    pub depth: u16,
+    pub child_count: usize,
+    pub is_expanded: bool,
 }
 
 pub struct ExeMetadata {
@@ -177,7 +220,9 @@ struct MemoryUsage {
 
 
 enum RefreshSpeed {
-    High, Medium, Low,
+    High,
+    Medium,
+    Low,
     Paused,
 }
 
@@ -207,6 +252,8 @@ pub struct Processes {
     exe_cache: HashMap<String, ExeMetadata>,
 
     expanded_pids: HashSet<u32>,
+    children_by_parent: HashMap<u32, Vec<u32>>,
+    visible_rows: Vec<ProcessTreeRow>,
 
     search_filter: String,
     refresh_speed_ms: u16,
@@ -216,9 +263,11 @@ pub struct Processes {
 impl Default for Processes {
     fn default() -> Self {
         Self {
-            cache: HashMap::new(),
-            exe_cache: HashMap::new(),
+            cache: HashMap::with_capacity(INITIAL_PROCESS_CAPACITY),
+            exe_cache: HashMap::with_capacity(INITIAL_EXE_CAPACITY),
             expanded_pids: HashSet::new(),
+            children_by_parent: HashMap::with_capacity(INITIAL_PROCESS_CAPACITY),
+            visible_rows: Vec::with_capacity(INITIAL_PROCESS_CAPACITY),
 
             search_filter: String::new(),
             refresh_speed_ms: 1000,
@@ -284,13 +333,11 @@ struct IconInfoGuard(ICONINFO);
 
 impl Drop for IconInfoGuard {
     fn drop(&mut self) {
-        unsafe {
-            if !self.0.hbmColor.is_invalid() {
-                let _ = DeleteObject(self.0.hbmColor.into());
-            }
-            if !self.0.hbmMask.is_invalid() {
-                let _ = DeleteObject(self.0.hbmMask.into());
-            }
+        if !self.0.hbmColor.is_invalid() {
+            let _ = unsafe { DeleteObject(self.0.hbmColor.into()) };
+        }
+        if !self.0.hbmMask.is_invalid() {
+            let _ = unsafe { DeleteObject(self.0.hbmMask.into()) };
         }
     }
 }
@@ -311,7 +358,7 @@ fn snapshot_processes() -> Result<OwnedHandle> {
 }
 
 
-fn read_snapshot() -> Result<Vec<SnapshotEntry>> {
+fn read_snapshot(capacity_hint: usize) -> Result<Vec<SnapshotEntry>> {
     let snapshot = snapshot_processes()?;
 
     let mut process_entry = PROCESSENTRY32W {
@@ -319,9 +366,9 @@ fn read_snapshot() -> Result<Vec<SnapshotEntry>> {
         ..Default::default()
     };
 
-    unsafe { Process32FirstW(snapshot.get(), &mut process_entry)? };
+    unsafe { Process32FirstW(snapshot.get(), &mut process_entry) }?;
 
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(capacity_hint.max(INITIAL_PROCESS_CAPACITY));
     loop {
         entries.push(SnapshotEntry {
             pid: process_entry.th32ProcessID,
@@ -337,6 +384,60 @@ fn read_snapshot() -> Result<Vec<SnapshotEntry>> {
     }
 
     Ok(entries)
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            std::ptr::addr_of_mut!(cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    res.is_ok() && cloaked != 0
+}
+
+unsafe extern "system" fn enum_visible_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL::from(true);
+    }
+
+    // Fereastră deținută (dialog/popup) => nu e fereastra principală a aplicației
+    let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }
+        .map(|owner| !owner.is_invalid())
+        .unwrap_or(false);
+    if has_owner {
+        return BOOL::from(true);
+    }
+
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+    let is_tool_window = (ex_style & (WS_EX_TOOLWINDOW.0 as i32)) != 0;
+    let is_app_window = (ex_style & (WS_EX_APPWINDOW.0 as i32)) != 0;
+    if is_tool_window && !is_app_window {
+        return BOOL::from(true);
+    }
+
+    if unsafe { GetWindowTextLengthW(hwnd) } == 0 || is_window_cloaked(hwnd) {
+        return BOOL::from(true);
+    }
+
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != 0 {
+        let pids = unsafe { &mut *(lparam.0 as *mut HashSet<u32>) };
+        pids.insert(pid);
+    }
+
+    BOOL::from(true)
+}
+
+fn collect_visible_window_pids() -> HashSet<u32> {
+    let mut pids = HashSet::with_capacity(64);
+    let lparam = LPARAM(std::ptr::addr_of_mut!(pids) as isize);
+    let _ = unsafe { EnumWindows(Some(enum_visible_windows_proc), lparam) };
+    pids
 }
 
 fn read_system_time() -> Option<u64> {
@@ -472,9 +573,11 @@ fn make_top_down_bgra_bmi(width: i32, height: i32) -> Option<BITMAPINFO> {
     let mut bmi = BITMAPINFO::default();
     bmi.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,  biHeight: neg_height,
+        biWidth: width,
+        biHeight: neg_height,
         biPlanes: 1,
-        biBitCount: 32, biCompression: BI_RGB.0,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
         ..Default::default()
     };
     Some(bmi)
@@ -482,7 +585,7 @@ fn make_top_down_bgra_bmi(width: i32, height: i32) -> Option<BITMAPINFO> {
 
 unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let mut raw_icon_info = ICONINFO::default();
-    GetIconInfo(hicon, &mut raw_icon_info).ok()?;
+    unsafe { GetIconInfo(hicon, &mut raw_icon_info) }.ok()?;
     let icon_info = IconInfoGuard(raw_icon_info);
 
     let is_color = !icon_info.0.hbmColor.is_invalid();
@@ -495,11 +598,13 @@ unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     };
 
     let mut bitmap = BITMAP::default();
-    let written_size = GetObjectW(
-        target_bitmap.into(),
-        std::mem::size_of::<BITMAP>() as i32,
-        Some(std::ptr::addr_of_mut!(bitmap).cast()),
-    );
+    let written_size = unsafe {
+        GetObjectW(
+            target_bitmap.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(std::ptr::addr_of_mut!(bitmap).cast()),
+        )
+    };
     if written_size <= 0 {
         return None;
     }
@@ -519,7 +624,7 @@ unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let h_usize = usize::try_from(height).ok()?;
     let byte_len = w_usize.checked_mul(h_usize)?.checked_mul(4)?;
 
-    let hdc = DcGuard(CreateCompatibleDC(None));
+    let hdc = DcGuard(unsafe { CreateCompatibleDC(None) });
     if hdc.0.is_invalid() {
         return None;
     }
@@ -530,15 +635,17 @@ unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
         let mut mask_bgra = vec![0u8; mask_byte_len];
         let mut bmi = make_top_down_bgra_bmi(width, mask_height)?;
 
-        let bits = GetDIBits(
-            hdc.0,
-            icon_info.0.hbmMask,
-            0,
-            mask_height as u32,
-            Some(mask_bgra.as_mut_ptr().cast()),
-            &mut bmi,
-            DIB_RGB_COLORS,
-        );
+        let bits = unsafe {
+            GetDIBits(
+                hdc.0,
+                icon_info.0.hbmMask,
+                0,
+                mask_height as u32,
+                Some(mask_bgra.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
         if bits <= 0 {
             return None;
         }
@@ -567,15 +674,17 @@ unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let mut pixels = vec![0u8; byte_len];
     let mut bmi = make_top_down_bgra_bmi(width, height)?;
 
-    let bits = GetDIBits(
-        hdc.0,
-        icon_info.0.hbmColor,
-        0,
-        height as u32,
-        Some(pixels.as_mut_ptr().cast()),
-        &mut bmi,
-        DIB_RGB_COLORS,
-    );
+    let bits = unsafe {
+        GetDIBits(
+            hdc.0,
+            icon_info.0.hbmColor,
+            0,
+            height as u32,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
     if bits <= 0 {
         return None;
     }
@@ -585,15 +694,17 @@ unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let mask_pixels = if !has_alpha && !icon_info.0.hbmMask.is_invalid() {
         let mut mask_buf = vec![0u8; byte_len];
         let mut mask_bmi = make_top_down_bgra_bmi(width, height)?;
-        let mask_bits = GetDIBits(
-            hdc.0,
-            icon_info.0.hbmMask,
-            0,
-            height as u32,
-            Some(mask_buf.as_mut_ptr().cast()),
-            &mut mask_bmi,
-            DIB_RGB_COLORS,
-        );
+        let mask_bits = unsafe {
+            GetDIBits(
+                hdc.0,
+                icon_info.0.hbmMask,
+                0,
+                height as u32,
+                Some(mask_buf.as_mut_ptr().cast()),
+                &mut mask_bmi,
+                DIB_RGB_COLORS,
+            )
+        };
         (mask_bits > 0).then_some(mask_buf)
     } else {
         None
@@ -688,6 +799,7 @@ fn build_cached_process(
     current_system_time: Option<u64>,
     exe_cache: &mut HashMap<String, ExeMetadata>,
     total_phys: u64,
+    visible_window_pids: &HashSet<u32>,
 ) -> CachedProcess {
     let (prev_kernel_time, prev_user_time, prev_system_time) = match (times, current_system_time) {
         (Some(t), Some(sys)) => (t.kernel, t.user, sys),
@@ -695,8 +807,7 @@ fn build_cached_process(
     };
 
     let mut process_buffer = CachedProcess {
-        pid: entry.pid,
-        parent_pid: entry.parent_pid,
+        pid: entry.pid, parent_pid: entry.parent_pid,
         process_name: entry.process_name.clone(),
         creation_time: times.map_or(CREATION_TIME_UNKNOWN, |t| t.creation),
         prev_kernel_time,
@@ -717,9 +828,8 @@ fn build_cached_process(
 
     resolve_exe_metadata(exe_cache, &mut process_buffer);
     process_buffer.app_name = derive_name(&process_buffer.description, &process_buffer.process_name);
+    process_buffer.update_group(visible_window_pids.contains(&entry.pid));
 
-    // 5. Clasifică process_buffer.group ("Apps" dacă are fereastră principală vizibilă,
-    //    altfel "Background processes")
     if let Some(usage) = process_handle.and_then(|h| read_memory_usage(h.get(), total_phys)) {
         process_buffer.update_memory(usage);
     }
@@ -734,6 +844,7 @@ fn refresh_cached_process(
     times: Option<ProcessTimes>,
     current_system_time: Option<u64>,
     total_phys: u64,
+    visible_window_pids: &HashSet<u32>,
 ) {
     if let (Some(times), Some(sys_time)) = (times, current_system_time) {
         cached.update_cpu(times, sys_time);
@@ -743,70 +854,140 @@ fn refresh_cached_process(
         cached.update_memory(usage);
     }
 
+    cached.update_group(visible_window_pids.contains(&cached.pid));
     cached.parent_pid = parent_pid;
 }
 
 
 fn extract_file_description(path_lpcwstr: PCWSTR) -> String {
-    unsafe {
-        let mut dummy_handle: u32 = 0;
-        let version_info_size = GetFileVersionInfoSizeW(path_lpcwstr, Some(&mut dummy_handle));
-        if version_info_size == 0 {
-            return String::new();
-        }
+    let mut dummy_handle: u32 = 0;
+    let version_info_size = unsafe { GetFileVersionInfoSizeW(path_lpcwstr, Some(&mut dummy_handle)) };
+    if version_info_size == 0 {
+        return String::new();
+    }
 
-        let mut buffer = vec![0u8; version_info_size as usize];
-        if GetFileVersionInfoW(
+    let mut buffer = vec![0u8; version_info_size as usize];
+    let info_ok = unsafe {
+        GetFileVersionInfoW(
             path_lpcwstr,
             None,
             version_info_size,
             buffer.as_mut_ptr().cast(),
         )
-        .is_err()
-        {
-            return String::new();
-        }
+    }.is_ok();
+    if !info_ok {
+        return String::new();
+    }
 
-        let trans_query: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
-        let mut trans_ptr: *mut c_void = std::ptr::null_mut();
-        let mut trans_bytes: u32 = 0;
+    let trans_query: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
+    let mut trans_ptr: *mut c_void = std::ptr::null_mut();
+    let mut trans_bytes: u32 = 0;
 
-        let sub_block_str = if VerQueryValueW(
+    let trans_found = unsafe {
+        VerQueryValueW(
             buffer.as_ptr().cast(),
             PCWSTR::from_raw(trans_query.as_ptr()),
             &mut trans_ptr,
             &mut trans_bytes,
         )
-        .as_bool()
-            && !trans_ptr.is_null()
-            && (trans_bytes as usize) >= std::mem::size_of::<LangAndCodePage>()
-        {
-            let lang_cp = *trans_ptr.cast::<LangAndCodePage>();
-            format!(
-                "\\StringFileInfo\\{:04x}{:04x}\\FileDescription\0",
-                lang_cp.language, lang_cp.code_page
-            )
-        } else {
-            String::from("\\StringFileInfo\\040904B0\\FileDescription\0")
-        };
+    }
+    .as_bool();
 
-        let sub_block: Vec<u16> = sub_block_str.encode_utf16().collect();
-        let mut value_ptr: *mut c_void = std::ptr::null_mut();
-        let mut value_len: u32 = 0;
+    let sub_block_str = if trans_found
+        && !trans_ptr.is_null()
+        && (trans_bytes as usize) >= std::mem::size_of::<LangAndCodePage>()
+    {
+        let lang_cp = unsafe { *trans_ptr.cast::<LangAndCodePage>() };
+        format!(
+            "\\StringFileInfo\\{:04x}{:04x}\\FileDescription\0",
+            lang_cp.language, lang_cp.code_page
+        )
+    } else {
+        String::from("\\StringFileInfo\\040904B0\\FileDescription\0")
+    };
 
-        let found = VerQueryValueW(
+    let sub_block: Vec<u16> = sub_block_str.encode_utf16().collect();
+    let mut value_ptr: *mut c_void = std::ptr::null_mut();
+    let mut value_len: u32 = 0;
+
+    let found = unsafe {
+        VerQueryValueW(
             buffer.as_ptr().cast(),
             PCWSTR::from_raw(sub_block.as_ptr()),
             &mut value_ptr,
             &mut value_len,
-        );
+        )
+    };
 
-        if found.as_bool() && !value_ptr.is_null() && value_len > 0 {
-            let value = std::slice::from_raw_parts(value_ptr.cast::<u16>(), value_len as usize);
-            let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
-            String::from_utf16_lossy(&value[..end]).trim().to_string()
-        } else {
-            String::new()
+    if found.as_bool() && !value_ptr.is_null() && value_len > 0 {
+        let value = unsafe { std::slice::from_raw_parts(value_ptr.cast::<u16>(), value_len as usize) };
+        let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
+        String::from_utf16_lossy(&value[..end]).trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn is_valid_parent(child: &CachedProcess, parent: &CachedProcess) -> bool {
+    if parent.pid == 0 || parent.pid == child.pid {
+        return false;
+    }
+
+    // Dacă părintele a fost creat după copil, PID-ul lui a fost reciclat
+    if parent.creation_time != CREATION_TIME_UNKNOWN
+        && child.creation_time != CREATION_TIME_UNKNOWN
+        && parent.creation_time > child.creation_time
+    {
+        return false;
+    }
+
+    true
+}
+
+fn sort_pids_by_display(pids: &mut [u32], cache: &HashMap<u32, CachedProcess>) {
+    pids.sort_unstable_by(|a, b| {
+        let pa = &cache[a];
+        let pb = &cache[b];
+
+        let group_ord = (pa.group != GROUP_APPS).cmp(&(pb.group != GROUP_APPS));
+        group_ord
+            .then_with(|| {
+                pa.app_name
+                    .bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(pb.app_name.bytes().map(|c| c.to_ascii_lowercase()))
+            })
+            .then_with(|| a.cmp(b))
+    });
+}
+
+fn append_subtree(
+    pid: u32,
+    depth: u16,
+    children_by_parent: &HashMap<u32, Vec<u32>>,
+    expanded_pids: &HashSet<u32>,
+    visible_rows: &mut Vec<ProcessTreeRow>
+) {
+    let children = children_by_parent.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+    let is_expanded = !children.is_empty() && expanded_pids.contains(&pid);
+
+    visible_rows.push(ProcessTreeRow {
+        pid,
+        depth,
+        child_count: children.len(),
+        is_expanded,
+    });
+
+    if is_expanded {
+        let next_depth = depth.saturating_add(1);
+        for &child_pid in children {
+            append_subtree(
+                child_pid,
+                next_depth,
+                children_by_parent,
+                expanded_pids,
+                visible_rows,
+            );
         }
     }
 }
@@ -814,49 +995,137 @@ fn extract_file_description(path_lpcwstr: PCWSTR) -> String {
 
 impl Processes {
     pub fn collect_processes(&mut self) -> Result<()> {
-        let entries = read_snapshot()?;
+        let entries = read_snapshot(self.cache.len())?;
         let seen_pids: HashSet<u32> = entries.iter().map(|e| e.pid).collect();
 
         let current_system_time = read_system_time();
         let total_phys = read_total_physical_memory();
+        let visible_window_pids = collect_visible_window_pids();
 
         for entry in &entries {
             let process_handle = open_process(entry.pid);
             let times = process_handle.as_ref().and_then(|h| read_process_times(h.get()));
 
-            if let Some(cached) = self
-                .cache
-                .get_mut(&entry.pid)
-                .filter(|c| c.is_same_process(times, &entry.process_name))
-            {
-                refresh_cached_process(
-                    cached,
-                    entry.parent_pid,
-                    process_handle.as_ref(),
-                    times,
-                    current_system_time,
-                    total_phys,
-                );
-            } else {
-                // === PROCES NOU SAU PID RECICLAT (Cache Miss) ===
-                let process_buffer = build_cached_process(
-                    entry,
-                    process_handle.as_ref(),
-                    times,
-                    current_system_time,
-                    &mut self.exe_cache,
-                    total_phys,
-                );
-                self.cache.insert(entry.pid, process_buffer);
+            match self.cache.entry(entry.pid) {
+                Entry::Occupied(mut occ)
+                    if occ.get().is_same_process(times, &entry.process_name) =>
+                {
+                    refresh_cached_process(
+                        occ.get_mut(),
+                        entry.parent_pid,
+                        process_handle.as_ref(),
+                        times,
+                        current_system_time,
+                        total_phys,
+                        &visible_window_pids,
+                    );
+                }
+                Entry::Occupied(mut occ) => {
+                    // === PID RECICLAT (Cache Miss) ===
+                    occ.insert(build_cached_process(
+                        entry,
+                        process_handle.as_ref(),
+                        times,
+                        current_system_time,
+                        &mut self.exe_cache,
+                        total_phys,
+                        &visible_window_pids,
+                    ));
+                }
+                Entry::Vacant(vac) => {
+                    // === PROCES NOU (Cache Miss) ===
+                    vac.insert(build_cached_process(
+                        entry,
+                        process_handle.as_ref(),
+                        times,
+                        current_system_time,
+                        &mut self.exe_cache,
+                        total_phys,
+                        &visible_window_pids,
+                    ));
+                }
             }
         }
 
         self.cache.retain(|pid, _| seen_pids.contains(pid));
         self.expanded_pids.retain(|pid| seen_pids.contains(pid));
 
-        // 3. Reconstruiește ierarhia părinte-copil după `parent_pid`, aplică `self.expanded_pids`
+        self.rebuild_hierarchy();
 
         Ok(())
+    }
+
+    pub fn rebuild_hierarchy(&mut self) {
+        self.children_by_parent.clear();
+        self.visible_rows.clear();
+
+        let mut parent_of: HashMap<u32, u32> = HashMap::with_capacity(self.cache.len());
+        for (&pid, proc) in &self.cache {
+            if let Some(parent) = self
+                .cache
+                .get(&proc.parent_pid)
+                .filter(|p| is_valid_parent(proc, p))
+            {
+                parent_of.insert(pid, parent.pid);
+            }
+        }
+
+        // Rupem eventualele cicluri (procese fără creation_time cu PID-uri reciclate)
+        let mut state: HashMap<u32, u8> = HashMap::with_capacity(self.cache.len()); // 1 = visiting, 2 = done
+        let all_pids: Vec<u32> = self.cache.keys().copied().collect();
+        let mut path = Vec::with_capacity(16);
+
+        for start_pid in all_pids {
+            if state.get(&start_pid).copied() == Some(2) {
+                continue;
+            }
+            path.clear();
+            let mut curr = start_pid;
+            loop {
+                match state.get(&curr).copied() {
+                    Some(2) => break,
+                    Some(1) => {
+                        parent_of.remove(&curr);
+                        break;
+                    }
+                    _ => {
+                        state.insert(curr, 1);
+                        path.push(curr);
+                        match parent_of.get(&curr).copied() {
+                            Some(next) => curr = next,
+                            None => break,
+                        }
+                    }
+                }
+            }
+            for &pid in &path {
+                state.insert(pid, 2);
+            }
+        }
+
+        let mut roots = Vec::with_capacity(self.cache.len());
+        for &pid in self.cache.keys() {
+            if let Some(&parent_pid) = parent_of.get(&pid) {
+                self.children_by_parent.entry(parent_pid).or_default().push(pid);
+            } else {
+                roots.push(pid);
+            }
+        }
+
+        sort_pids_by_display(&mut roots, &self.cache);
+        for children in self.children_by_parent.values_mut() {
+            sort_pids_by_display(children, &self.cache);
+        }
+
+        for root_pid in roots {
+            append_subtree(
+                root_pid,
+                0,
+                &self.children_by_parent,
+                &self.expanded_pids,
+                &mut self.visible_rows,
+            );
+        }
     }
 }
 
