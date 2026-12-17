@@ -1,12 +1,13 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::os::raw::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use qtbridge::qobject;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
+use serde::{Serialize};
 use windows::core::{BOOL, PCWSTR, PWSTR, Result};
 
 use windows::Win32::System::Com::{
@@ -17,7 +18,8 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, LPARAM, S_FALSE, S_OK,
+    CloseHandle, FILETIME, HANDLE, HWND, LPARAM,
+    ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PARTIAL_COPY, S_FALSE, S_OK
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
@@ -46,6 +48,14 @@ use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessesResponse<'a> {
+    paused: bool,
+    added: Vec<ProcessBaseInfo<'a>>,
+    removed: Vec<u32>,
+    rows: Vec<ProcessRefreshInfo<'a>>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessError {
@@ -63,10 +73,14 @@ static ERRORS: Mutex<Vec<ProcessError>> = Mutex::new(Vec::new());
 
 const INITIAL_PROCESS_CAPACITY: usize = 256;
 const INITIAL_EXE_CAPACITY: usize = 128;
+static EMPTY_ARC_STR: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(""));
 
 const GROUP_APPS: &str = "Apps";
 const GROUP_BACKGROUND: &str = "Background processes";
 
+fn empty_arc_str() -> Arc<str> {
+    Arc::clone(&EMPTY_ARC_STR)
+}
 
 fn report_error(code: u8, message: String) {
     let error = ProcessError { code, message };
@@ -84,29 +98,46 @@ fn report_error(code: u8, message: String) {
 
 const CREATION_TIME_UNKNOWN: u64 = u64::MAX;
 
-#[derive(Debug)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessBaseInfo<'a> {
+    pid: u32,
+    app_name: &'a str,
+    process_name: &'a str,
+    description: &'a str,
+    path: &'a str,
+    icon_source: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessRefreshInfo<'a> {
+    pid: u32,
+    depth: u8, child_count: u8,
+    is_expanded: bool,
+    group: &'a str,
+    cpu: f32, cpu_ratio: f32,
+    ram_mb: u32, ram_ratio: f32,
+    net_mbps: u16, net_ratio: f32,
+}
+
 pub struct CachedProcess {
-    pub pid: u32,
-    pub parent_pid: u32,
+    pub pid: u32, pub parent_pid: u32,
 
     pub group: String,
     pub app_name: String,
-    pub path: String,
-    pub process_name: String,
-    pub description: String,
-    pub icon_source: String,
+    pub path: Arc<str>,
+    pub process_name: Arc<str>,
+    pub description: Arc<str>,
+    pub icon_source: Arc<str>,
 
     pub creation_time: u64,
     pub prev_kernel_time: u64,
-    pub prev_user_time: u64,
-    pub prev_system_time: u64,
+    pub prev_user_time: u64, pub prev_system_time: u64,
 
-    pub cpu: f32,
-    pub cpu_ratio: f32,
-    pub ram_mb: f32,
-    pub ram_ratio: f32,
-    pub net_mbps: f32,
-    pub net_ratio: f32,
+    pub cpu: f32, pub cpu_ratio: f32,
+    pub ram_mb: f32, pub ram_ratio: f32,
+    pub net_mbps: f32, pub net_ratio: f32,
 }
 
 impl Default for CachedProcess {
@@ -117,10 +148,10 @@ impl Default for CachedProcess {
 
             group: String::from(GROUP_BACKGROUND),
             app_name: String::from(""),
-            path: String::from(""),
-            process_name: String::from(""),
-            description: String::from(""),
-            icon_source: String::from(""),
+            path: empty_arc_str(),
+            process_name: empty_arc_str(),
+            description: empty_arc_str(),
+            icon_source: empty_arc_str(),
 
             creation_time: CREATION_TIME_UNKNOWN,
             prev_kernel_time: 0,
@@ -139,7 +170,7 @@ impl Default for CachedProcess {
 
 impl CachedProcess {
     fn is_same_process(&self, times: Option<ProcessTimes>, process_name: &str) -> bool {
-        if self.process_name != process_name {
+        if self.process_name.as_ref() != process_name {
             return false;
         }
         match times {
@@ -195,34 +226,29 @@ pub struct ProcessTreeRow {
 }
 
 pub struct ExeMetadata {
-    pub description: String,
-    pub icon_source: String,
+    pub description: Arc<str>,
+    pub icon_source: Arc<str>,
 }
 
 struct SnapshotEntry {
-    pid: u32,
-    parent_pid: u32,
+    pid: u32, parent_pid: u32,
     process_name: String,
 }
 
 #[derive(Clone, Copy)]
 struct ProcessTimes {
     creation: u64,
-    kernel: u64,
-    user: u64,
+    kernel: u64, user: u64,
 }
 
 #[derive(Clone, Copy)]
 struct MemoryUsage {
-    ram_mb: f32,
-    ram_ratio: f32,
+    ram_mb: f32, ram_ratio: f32,
 }
 
 
 enum RefreshSpeed {
-    High,
-    Medium,
-    Low,
+    High, Medium, Low,
     Paused,
 }
 
@@ -249,7 +275,7 @@ impl RefreshSpeed {
 
 pub struct Processes {
     cache: HashMap<u32, CachedProcess>,
-    exe_cache: HashMap<String, ExeMetadata>,
+    exe_cache: HashMap<Arc<str>, ExeMetadata>,
 
     expanded_pids: HashSet<u32>,
     children_by_parent: HashMap<u32, Vec<u32>>,
@@ -258,6 +284,7 @@ pub struct Processes {
     search_filter: String,
     refresh_speed_ms: u16,
     paused: bool,
+    sent_processes: HashMap<u32, (u64, Arc<str>)>,
 }
 
 impl Default for Processes {
@@ -272,6 +299,7 @@ impl Default for Processes {
             search_filter: String::new(),
             refresh_speed_ms: 1000,
             paused: false,
+            sent_processes: HashMap::with_capacity(INITIAL_PROCESS_CAPACITY)
         }
     }
 }
@@ -289,8 +317,7 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct LangAndCodePage {
-    language: u16,
-    code_page: u16,
+    language: u16, code_page: u16,
 }
 
 
@@ -538,21 +565,35 @@ fn read_memory_usage(handle: HANDLE, total_phys: u64) -> Option<MemoryUsage> {
     })
 }
 
-fn query_image_path(handle: HANDLE) -> Option<String> {
+fn is_ignorable_query_error(e: &windows::core::Error) -> bool {
+    let code = e.code();
+    code == ERROR_ACCESS_DENIED.to_hresult()
+        || code == ERROR_GEN_FAILURE.to_hresult()
+        || code == ERROR_INVALID_PARAMETER.to_hresult()
+        || code == ERROR_INVALID_HANDLE.to_hresult()
+        || code == ERROR_PARTIAL_COPY.to_hresult()
+}
+
+fn query_image_path(handle: HANDLE) -> Result<Option<Arc<str>>> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
 
-    unsafe {
+    let res = unsafe {
         QueryFullProcessImageNameW(
             handle,
             PROCESS_NAME_WIN32,
             PWSTR::from_raw(buf.as_mut_ptr()),
             &mut len,
         )
-    }
-    .ok()?;
+    };
 
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
+    match res {
+        Ok(()) => Ok(Some(Arc::from(String::from_utf16_lossy(
+            &buf[..len as usize],
+        )))),
+        Err(e) if is_ignorable_query_error(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn encode_rgba_to_png_data_url(width: u32, height: u32, rgba: &[u8]) -> Option<String> {
@@ -654,9 +695,10 @@ unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
         let mut rgba = vec![0u8; byte_len];
 
         for ((dst, and_px), xor_px) in rgba
-            .chunks_exact_mut(4)
-            .zip(and_mask.chunks_exact(4))
-            .zip(xor_mask.chunks_exact(4))
+            .as_chunks_mut::<4>().0
+            .iter_mut()
+            .zip(and_mask.as_chunks::<4>().0)
+            .zip(xor_mask.as_chunks::<4>().0)
         {
             let and_bit = and_px[0] != 0;
             let xor_bit = xor_px[0] != 0;
@@ -689,7 +731,7 @@ unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
 
-    let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+    let has_alpha = pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
 
     let mask_pixels = if !has_alpha && !icon_info.0.hbmMask.is_invalid() {
         let mut mask_buf = vec![0u8; byte_len];
@@ -711,12 +753,17 @@ unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     };
 
     if let Some(mask) = mask_pixels {
-        for (px, mpx) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+        for (px, mpx) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(mask.as_chunks::<4>().0)
+        {
             px.swap(0, 2); // BGRA -> RGBA
             px[3] = if mpx[0] == 0 { 255 } else { 0 };
         }
     } else {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.swap(0, 2); // BGRA -> RGBA
             if !has_alpha {
                 px[3] = 255;
@@ -764,10 +811,10 @@ fn derive_name(description: &str, process_name: &str) -> String {
 }
 
 
-fn resolve_exe_metadata(exe_cache: &mut HashMap<String, ExeMetadata>, process: &mut CachedProcess) {
+fn resolve_exe_metadata(exe_cache: &mut HashMap<Arc<str>, ExeMetadata>, process: &mut CachedProcess) {
     if let Some(exe_meta) = exe_cache.get(&process.path) {
-        process.description = exe_meta.description.clone();
-        process.icon_source = exe_meta.icon_source.clone();
+        process.description = Arc::clone(&exe_meta.description);
+        process.icon_source = Arc::clone(&exe_meta.icon_source);
     } else if !process.path.is_empty() {
         let wide_path: Vec<u16> = process
             .path
@@ -776,16 +823,22 @@ fn resolve_exe_metadata(exe_cache: &mut HashMap<String, ExeMetadata>, process: &
             .collect();
         let path_lpcwstr = PCWSTR::from_raw(wide_path.as_ptr());
 
-        process.description = extract_file_description(path_lpcwstr);
+        let description = extract_file_description(path_lpcwstr);
+        process.description = if description.is_empty() {
+            empty_arc_str()
+        } else {
+            Arc::from(description)
+        };
+
         if let Some(data_url) = extract_icon_data_url(path_lpcwstr) {
-            process.icon_source = data_url;
+            process.icon_source = Arc::from(data_url);
         }
 
         exe_cache.insert(
-            process.path.clone(),
+            Arc::clone(&process.path),
             ExeMetadata {
-                description: process.description.clone(),
-                icon_source: process.icon_source.clone(),
+                description: Arc::clone(&process.description),
+                icon_source: Arc::clone(&process.icon_source),
             },
         );
     }
@@ -795,9 +848,8 @@ fn resolve_exe_metadata(exe_cache: &mut HashMap<String, ExeMetadata>, process: &
 fn build_cached_process(
     entry: &SnapshotEntry,
     process_handle: Option<&OwnedHandle>,
-    times: Option<ProcessTimes>,
-    current_system_time: Option<u64>,
-    exe_cache: &mut HashMap<String, ExeMetadata>,
+    times: Option<ProcessTimes>, current_system_time: Option<u64>,
+    exe_cache: &mut HashMap<Arc<str>, ExeMetadata>,
     total_phys: u64,
     visible_window_pids: &HashSet<u32>,
 ) -> CachedProcess {
@@ -808,26 +860,31 @@ fn build_cached_process(
 
     let mut process_buffer = CachedProcess {
         pid: entry.pid, parent_pid: entry.parent_pid,
-        process_name: entry.process_name.clone(),
+        process_name: Arc::from(entry.process_name.as_str()),
         creation_time: times.map_or(CREATION_TIME_UNKNOWN, |t| t.creation),
-        prev_kernel_time,
-        prev_user_time,
-        prev_system_time,
+        prev_kernel_time, prev_user_time, prev_system_time,
         ..Default::default()
     };
 
-    if let Some(handle) = process_handle {
+    // PID 4 (System) este pseudo-proces de kernel, fără executabil Win32
+    if entry.pid != 4 && let Some(handle) = process_handle {
         match query_image_path(handle.get()) {
-            Some(path) => process_buffer.path = path,
-            None => report_error(
+            Ok(Some(path)) => process_buffer.path = path,
+            Ok(None) => {}
+            Err(e) => report_error(
                 2,
-                format!("Cannot get executable path for process {}", process_buffer.pid),
+                format!(
+                    "Cannot get executable path for process {}: {}",
+                    process_buffer.pid,
+                    e.message()
+                ),
             ),
         }
     }
 
     resolve_exe_metadata(exe_cache, &mut process_buffer);
-    process_buffer.app_name = derive_name(&process_buffer.description, &process_buffer.process_name);
+    process_buffer.app_name =
+        derive_name(&process_buffer.description, &process_buffer.process_name);
     process_buffer.update_group(visible_window_pids.contains(&entry.pid));
 
     if let Some(usage) = process_handle.and_then(|h| read_memory_usage(h.get(), total_phys)) {
@@ -1127,14 +1184,106 @@ impl Processes {
             );
         }
     }
+
+    pub fn sync_sent_processes(&mut self) -> (Vec<u32>, Vec<u32>) {
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+
+        self.sent_processes.retain(|&pid, _| {
+            if self.cache.contains_key(&pid) {
+                true
+            } else {
+                removed.push(pid);
+                false
+            }
+        });
+
+        for (&pid, proc) in &self.cache {
+            let is_new = self
+                .sent_processes
+                .get(&pid)
+                .is_none_or(|(ct, name)| {
+                    *ct != proc.creation_time || name.as_ref() != proc.process_name.as_ref()
+                });
+            if is_new {
+                self.sent_processes
+                    .insert(pid, (proc.creation_time, Arc::clone(&proc.process_name)));
+                added.push(pid);
+            }
+        }
+
+        (added, removed)
+    }
+
+    pub fn build_rows(&self) -> Vec<ProcessRefreshInfo<'_>> {
+        let filter = self.search_filter.trim();
+
+        if filter.is_empty() {
+            return self
+                .visible_rows
+                .iter()
+                .filter_map(|row| {
+                    self.cache
+                        .get(&row.pid)
+                        .map(|proc| get_process_refresh_info(proc, row))
+                })
+                .collect();
+        }
+
+        let filter_lower = filter.to_lowercase();
+        let mut matching_pids: Vec<u32> = self
+            .cache
+            .values()
+            .filter(|proc| {
+                proc.app_name.to_lowercase().contains(&filter_lower)
+                    || proc.process_name.to_lowercase().contains(&filter_lower)
+                    || proc.pid.to_string().contains(&filter_lower)
+            })
+            .map(|proc| proc.pid)
+            .collect();
+
+        sort_pids_by_display(&mut matching_pids, &self.cache);
+
+        matching_pids
+            .into_iter()
+            .filter_map(|pid| {
+                self.cache.get(&pid).map(|proc| {
+                    let flat_row = ProcessTreeRow {
+                        pid,
+                        depth: 0, child_count: 0,
+                        is_expanded: false,
+                    };
+                    get_process_refresh_info(proc, &flat_row)
+                })
+            })
+            .collect()
+    }
 }
 
-fn get_process_base_info(pid: u32) {
-    todo!()
+fn get_process_base_info(proc: &CachedProcess) -> ProcessBaseInfo<'_> {
+    ProcessBaseInfo {
+        pid: proc.pid,
+        app_name: &proc.app_name,
+        process_name: &proc.process_name,
+        description: &proc.description,
+        path: &proc.path,
+        icon_source: &proc.icon_source,
+    }
 }
 
-fn get_process_refresh_info(pid: u32) {
-    todo!()
+fn get_process_refresh_info<'a>(
+    proc: &'a CachedProcess, row: &ProcessTreeRow,
+) -> ProcessRefreshInfo<'a> {
+    ProcessRefreshInfo {
+        pid: proc.pid,
+        depth: row.depth.min(u8::MAX as u16) as u8,
+        child_count: row.child_count.min(u8::MAX as usize) as u8,
+        is_expanded: row.is_expanded,
+        group: &proc.group,
+        cpu: proc.cpu, cpu_ratio: proc.cpu_ratio,
+        ram_mb: proc.ram_mb.round().max(0.0) as u32, ram_ratio: proc.ram_ratio,
+        net_mbps: proc.net_mbps.round().max(0.0) as u16, net_ratio: proc.net_ratio,
+    }
 }
 
 
@@ -1163,12 +1312,52 @@ impl Processes {
 
     #[qslot]
     pub fn refresh_processes(&mut self) -> String {
-        todo!()
+        if self.paused {
+            serde_json::to_string(&ProcessesResponse {
+                paused: true,
+                added: Vec::new(), removed: Vec::new(),
+                rows: Vec::new()
+            }).unwrap()
+        } else {
+            if let Err(e) = self.collect_processes() {
+                let default_err = ProcessesResponse {
+                    paused: self.paused,
+                    added: Vec::new(), removed: Vec::new(),
+                    rows: Vec::new()
+                };
+
+                report_error(3, e.message());
+                return serde_json::to_string(&default_err).unwrap();
+            }
+
+            let (added_pids, removed) = self.sync_sent_processes();
+            let added: Vec<_> = added_pids
+                .iter()
+                .filter_map(|pid| self.cache.get(pid).map(get_process_base_info))
+                .collect();
+            let rows = self.build_rows();
+
+            let final_proc = ProcessesResponse {
+                paused: false,
+                added, removed,
+                rows
+            };
+
+            serde_json::to_string(&final_proc).unwrap_or_else(|_| String::from("{}"))
+        }
     }
 
     #[qslot]
     pub fn filter_by_name(&mut self, name: String) -> String {
-        todo!()
+        self.search_filter = name;
+
+        let filtered_data = ProcessesResponse {
+            paused: self.paused,
+            added: Vec::new(), removed: Vec::new(),
+            rows: self.build_rows()
+        };
+
+        serde_json::to_string(&filtered_data).unwrap_or_else(|_| String::from("{}"))
     }
 
     #[qslot]

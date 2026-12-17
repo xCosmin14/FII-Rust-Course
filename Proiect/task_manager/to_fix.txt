@@ -1,2 +1,6 @@
 Arc<Str>
+Calculare network
+Scapă de erorile de acces refuzat
 Deschide thread separat pentru colectarea proceselor
+
+Ordonarea după diferite coloane
