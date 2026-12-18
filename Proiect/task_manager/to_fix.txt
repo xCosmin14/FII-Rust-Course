@@ -1,6 +1,3 @@
-Arc<Str>
 Calculare network
-Scapă de erorile de acces refuzat
+Calcularea total RAM+CPU+NETWORK
 Deschide thread separat pentru colectarea proceselor
-
-Ordonarea după diferite coloane

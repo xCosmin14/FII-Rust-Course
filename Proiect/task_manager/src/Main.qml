@@ -389,7 +389,8 @@ ApplicationWindow {
             spacing: Theme.sp2
 
             Canvas {
-                Layout.preferredWidth: 14; Layout.preferredHeight: 14
+                Layout.preferredWidth: 14; 
+                Layout.preferredHeight: 14
                 opacity: Theme.levelDropdownChevron
                 onPaint: {
                     var ctx = getContext("2d")

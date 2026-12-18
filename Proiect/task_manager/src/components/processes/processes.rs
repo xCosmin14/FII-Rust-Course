@@ -1,4 +1,5 @@
-use std::collections::hash_map::Entry;
+// region: Imports
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::os::raw::c_void;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -47,6 +48,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
+// endregion
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +71,7 @@ pub struct ProcessError {
 */
 
 const MAX_ERRORS: usize = 64;
+
 static ERRORS: Mutex<Vec<ProcessError>> = Mutex::new(Vec::new());
 
 const INITIAL_PROCESS_CAPACITY: usize = 256;
@@ -97,6 +100,37 @@ fn report_error(code: u8, message: String) {
 
 
 const CREATION_TIME_UNKNOWN: u64 = u64::MAX;
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortColumn {
+    Name, ProcessName,
+    Pid,
+    Path,
+    Description,
+    Cpu, Ram, Net,
+}
+
+impl SortColumn {
+    fn from_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "name" | "appname" | "app_name" => Some(Self::Name),
+            "processname" | "process_name" => Some(Self::ProcessName),
+            "pid" => Some(Self::Pid),
+            "path" => Some(Self::Path),
+            "description" => Some(Self::Description),
+            "cpu" => Some(Self::Cpu),
+            "ram" | "rammb" | "ram_mb" | "memory" => Some(Self::Ram),
+            "net" | "netmbps" | "net_mbps" | "network" => Some(Self::Net),
+            _ => None,
+        }
+    }
+
+    // La metrici (CPU, RAM, Net) primul click sortează descrescător (cei mai mari consumatori sus)
+    fn default_ascending(self) -> bool {
+        !matches!(self, Self::Cpu | Self::Ram | Self::Net)
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -280,11 +314,12 @@ pub struct Processes {
     expanded_pids: HashSet<u32>,
     children_by_parent: HashMap<u32, Vec<u32>>,
     visible_rows: Vec<ProcessTreeRow>,
+    roots: Vec<u32>,
 
     search_filter: String,
+    sort_column: SortColumn, sort_order: bool, //0 - asc, 1 - desc
     refresh_speed_ms: u16,
     paused: bool,
-    sent_processes: HashMap<u32, (u64, Arc<str>)>,
 }
 
 impl Default for Processes {
@@ -295,11 +330,12 @@ impl Default for Processes {
             expanded_pids: HashSet::new(),
             children_by_parent: HashMap::with_capacity(INITIAL_PROCESS_CAPACITY),
             visible_rows: Vec::with_capacity(INITIAL_PROCESS_CAPACITY),
+            roots: Vec::with_capacity(64),
 
             search_filter: String::new(),
+            sort_column: SortColumn::ProcessName, sort_order: false,
             refresh_speed_ms: 1000,
             paused: false,
-            sent_processes: HashMap::with_capacity(INITIAL_PROCESS_CAPACITY)
         }
     }
 }
@@ -614,12 +650,11 @@ fn make_top_down_bgra_bmi(width: i32, height: i32) -> Option<BITMAPINFO> {
     let mut bmi = BITMAPINFO::default();
     bmi.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,
-        biHeight: neg_height,
+        biWidth: width, biHeight: neg_height,
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
-        ..Default::default()
+        ..BITMAPINFOHEADER::default()
     };
     Some(bmi)
 }
@@ -668,49 +703,6 @@ unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let hdc = DcGuard(unsafe { CreateCompatibleDC(None) });
     if hdc.0.is_invalid() {
         return None;
-    }
-
-    if !is_color {
-        let mask_height = height.checked_mul(2)?;
-        let mask_byte_len = byte_len.checked_mul(2)?;
-        let mut mask_bgra = vec![0u8; mask_byte_len];
-        let mut bmi = make_top_down_bgra_bmi(width, mask_height)?;
-
-        let bits = unsafe {
-            GetDIBits(
-                hdc.0,
-                icon_info.0.hbmMask,
-                0,
-                mask_height as u32,
-                Some(mask_bgra.as_mut_ptr().cast()),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            )
-        };
-        if bits <= 0 {
-            return None;
-        }
-
-        let (and_mask, xor_mask) = mask_bgra.split_at(byte_len);
-        let mut rgba = vec![0u8; byte_len];
-
-        for ((dst, and_px), xor_px) in rgba
-            .as_chunks_mut::<4>().0
-            .iter_mut()
-            .zip(and_mask.as_chunks::<4>().0)
-            .zip(xor_mask.as_chunks::<4>().0)
-        {
-            let and_bit = and_px[0] != 0;
-            let xor_bit = xor_px[0] != 0;
-            match (and_bit, xor_bit) {
-                (false, false) => dst.copy_from_slice(&[0, 0, 0, 255]),
-                (false, true) => dst.copy_from_slice(&[255, 255, 255, 255]),
-                (true, false) => dst.copy_from_slice(&[0, 0, 0, 0]),
-                (true, true) => dst.copy_from_slice(&[0, 0, 0, 255]),
-            }
-        }
-
-        return Some((width as u32, height as u32, rgba));
     }
 
     let mut pixels = vec![0u8; byte_len];
@@ -803,10 +795,9 @@ fn derive_name(description: &str, process_name: &str) -> String {
     let is_valid = !desc.is_empty() && !desc.starts_with("TODO:");
 
     let name = if is_valid { desc } else { process_name };
-    if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
-        name[..name.len() - 4].to_string()
-    } else {
-        name.to_string()
+    match name.len().checked_sub(4).filter(|&i| i > 0).and_then(|i| name.get(i..).map(|ext| (i, ext))) {
+        Some((i, ext)) if ext.eq_ignore_ascii_case(".exe") => name[..i].to_string(),
+        _ => name.to_string(),
     }
 }
 
@@ -1001,19 +992,35 @@ fn is_valid_parent(child: &CachedProcess, parent: &CachedProcess) -> bool {
     true
 }
 
-fn sort_pids_by_display(pids: &mut [u32], cache: &HashMap<u32, CachedProcess>) {
+
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+fn sort_pids_by_display(pids: &mut [u32], cache: &HashMap<u32, CachedProcess>, column: SortColumn, order: bool) {
     pids.sort_unstable_by(|a, b| {
         let pa = &cache[a];
         let pb = &cache[b];
 
         let group_ord = (pa.group != GROUP_APPS).cmp(&(pb.group != GROUP_APPS));
+
+        let col_ord = match column {
+            SortColumn::Name => cmp_ascii_ignore_case(&pa.app_name, &pb.app_name),
+            SortColumn::ProcessName => cmp_ascii_ignore_case(&pa.process_name, &pb.process_name),
+            SortColumn::Pid => pa.pid.cmp(&pb.pid),
+            SortColumn::Path => cmp_ascii_ignore_case(&pa.path, &pb.path),
+            SortColumn::Description => cmp_ascii_ignore_case(&pa.description, &pb.description),
+            SortColumn::Cpu => pa.cpu.total_cmp(&pb.cpu),
+            SortColumn::Ram => pa.ram_mb.total_cmp(&pb.ram_mb),
+            SortColumn::Net => pa.net_mbps.total_cmp(&pb.net_mbps),
+        };
+        let col_ord = if order { col_ord.reverse() } else { col_ord };
+
         group_ord
-            .then_with(|| {
-                pa.app_name
-                    .bytes()
-                    .map(|c| c.to_ascii_lowercase())
-                    .cmp(pb.app_name.bytes().map(|c| c.to_ascii_lowercase()))
-            })
+            .then(col_ord)
+            .then_with(|| cmp_ascii_ignore_case(&pa.app_name, &pb.app_name))
             .then_with(|| a.cmp(b))
     });
 }
@@ -1051,7 +1058,8 @@ fn append_subtree(
 
 
 impl Processes {
-    pub fn collect_processes(&mut self) -> Result<()> {
+    /// Întoarce `(added, removed)`: PID-urile apărute sau reciclate și cele dispărute în acest tick.
+    pub fn collect_processes(&mut self) -> Result<(Vec<u32>, Vec<u32>)> {
         let entries = read_snapshot(self.cache.len())?;
         let seen_pids: HashSet<u32> = entries.iter().map(|e| e.pid).collect();
 
@@ -1059,122 +1067,124 @@ impl Processes {
         let total_phys = read_total_physical_memory();
         let visible_window_pids = collect_visible_window_pids();
 
+        let mut added = Vec::new();
         for entry in &entries {
             let process_handle = open_process(entry.pid);
             let times = process_handle.as_ref().and_then(|h| read_process_times(h.get()));
 
-            match self.cache.entry(entry.pid) {
-                Entry::Occupied(mut occ)
-                    if occ.get().is_same_process(times, &entry.process_name) =>
-                {
-                    refresh_cached_process(
-                        occ.get_mut(),
-                        entry.parent_pid,
-                        process_handle.as_ref(),
-                        times,
-                        current_system_time,
-                        total_phys,
-                        &visible_window_pids,
-                    );
-                }
-                Entry::Occupied(mut occ) => {
-                    // === PID RECICLAT (Cache Miss) ===
-                    occ.insert(build_cached_process(
-                        entry,
-                        process_handle.as_ref(),
-                        times,
-                        current_system_time,
-                        &mut self.exe_cache,
-                        total_phys,
-                        &visible_window_pids,
-                    ));
-                }
-                Entry::Vacant(vac) => {
-                    // === PROCES NOU (Cache Miss) ===
-                    vac.insert(build_cached_process(
-                        entry,
-                        process_handle.as_ref(),
-                        times,
-                        current_system_time,
-                        &mut self.exe_cache,
-                        total_phys,
-                        &visible_window_pids,
-                    ));
-                }
+            if let Some(cached) = self
+                .cache
+                .get_mut(&entry.pid)
+                .filter(|c| c.is_same_process(times, &entry.process_name))
+            {
+                refresh_cached_process(
+                    cached,
+                    entry.parent_pid,
+                    process_handle.as_ref(),
+                    times,
+                    current_system_time,
+                    total_phys,
+                    &visible_window_pids,
+                );
+            } else {
+                // === PROCES NOU SAU PID RECICLAT (Cache Miss) ===
+                let process_buffer = build_cached_process(
+                    entry,
+                    process_handle.as_ref(),
+                    times,
+                    current_system_time,
+                    &mut self.exe_cache,
+                    total_phys,
+                    &visible_window_pids,
+                );
+                self.cache.insert(entry.pid, process_buffer);
+                added.push(entry.pid);
             }
         }
 
-        self.cache.retain(|pid, _| seen_pids.contains(pid));
+        let mut removed = Vec::new();
+        self.cache.retain(|&pid, _| {
+            let alive = seen_pids.contains(&pid);
+            if !alive {
+                removed.push(pid);
+            }
+            alive
+        });
         self.expanded_pids.retain(|pid| seen_pids.contains(pid));
 
         self.rebuild_hierarchy();
 
-        Ok(())
+        Ok((added, removed))
     }
 
     pub fn rebuild_hierarchy(&mut self) {
+        self.roots.clear();
         self.children_by_parent.clear();
-        self.visible_rows.clear();
 
         let mut parent_of: HashMap<u32, u32> = HashMap::with_capacity(self.cache.len());
         for (&pid, proc) in &self.cache {
             if let Some(parent) = self
                 .cache
                 .get(&proc.parent_pid)
-                .filter(|p| is_valid_parent(proc, p))
+                .filter(|p| {
+                    !p.process_name.eq_ignore_ascii_case("explorer.exe") ||
+                    proc.process_name.eq_ignore_ascii_case("explorer.exe")
+                })
             {
                 parent_of.insert(pid, parent.pid);
             }
         }
 
-        // Rupem eventualele cicluri (procese fără creation_time cu PID-uri reciclate)
-        let mut state: HashMap<u32, u8> = HashMap::with_capacity(self.cache.len()); // 1 = visiting, 2 = done
-        let all_pids: Vec<u32> = self.cache.keys().copied().collect();
-        let mut path = Vec::with_capacity(16);
-
-        for start_pid in all_pids {
-            if state.get(&start_pid).copied() == Some(2) {
-                continue;
-            }
-            path.clear();
-            let mut curr = start_pid;
-            loop {
-                match state.get(&curr).copied() {
-                    Some(2) => break,
-                    Some(1) => {
-                        parent_of.remove(&curr);
-                        break;
-                    }
-                    _ => {
-                        state.insert(curr, 1);
-                        path.push(curr);
-                        match parent_of.get(&curr).copied() {
-                            Some(next) => curr = next,
-                            None => break,
-                        }
-                    }
+        for &pid in self.cache.keys() {
+            let mut curr = pid;
+            for _ in 0..self.cache.len() {
+                match parent_of.get(&curr) {
+                    Some(&next) => curr = next,
+                    None => break,
+                }
+                if curr == pid {
+                    parent_of.remove(&pid);
+                    break;
                 }
             }
-            for &pid in &path {
-                state.insert(pid, 2);
-            }
         }
 
-        let mut roots = Vec::with_capacity(self.cache.len());
         for &pid in self.cache.keys() {
             if let Some(&parent_pid) = parent_of.get(&pid) {
-                self.children_by_parent.entry(parent_pid).or_default().push(pid);
+                self.children_by_parent
+                    .entry(parent_pid)
+                    .or_default()
+                    .push(pid);
             } else {
-                roots.push(pid);
+                self.roots.push(pid);
             }
         }
 
-        sort_pids_by_display(&mut roots, &self.cache);
+        self.sort_hierarchy();
+    }
+
+    pub fn sort_hierarchy(&mut self) {
+        sort_pids_by_display(
+            &mut self.roots,
+            &self.cache,
+            self.sort_column,
+            self.sort_order,
+        );
         for children in self.children_by_parent.values_mut() {
-            sort_pids_by_display(children, &self.cache);
+            sort_pids_by_display(
+                children,
+                &self.cache,
+                self.sort_column,
+                self.sort_order,
+            );
         }
 
-        for root_pid in roots {
+        self.rebuild_visible_rows();
+    }
+
+    pub fn rebuild_visible_rows(&mut self) {
+        self.visible_rows.clear();
+        for &root_pid in &self.roots {
             append_subtree(
                 root_pid,
                 0,
@@ -1185,34 +1195,14 @@ impl Processes {
         }
     }
 
-    pub fn sync_sent_processes(&mut self) -> (Vec<u32>, Vec<u32>) {
-        let mut removed = Vec::new();
-        let mut added = Vec::new();
-
-        self.sent_processes.retain(|&pid, _| {
-            if self.cache.contains_key(&pid) {
-                true
-            } else {
-                removed.push(pid);
-                false
-            }
-        });
-
-        for (&pid, proc) in &self.cache {
-            let is_new = self
-                .sent_processes
-                .get(&pid)
-                .is_none_or(|(ct, name)| {
-                    *ct != proc.creation_time || name.as_ref() != proc.process_name.as_ref()
-                });
-            if is_new {
-                self.sent_processes
-                    .insert(pid, (proc.creation_time, Arc::clone(&proc.process_name)));
-                added.push(pid);
-            }
-        }
-
-        (added, removed)
+    fn rows_only_response(&self) -> String {
+        let response = ProcessesResponse {
+            paused: self.paused,
+            added: Vec::new(),
+            removed: Vec::new(),
+            rows: self.build_rows(),
+        };
+        serde_json::to_string(&response).unwrap_or_else(|_| String::from("{}"))
     }
 
     pub fn build_rows(&self) -> Vec<ProcessRefreshInfo<'_>> {
@@ -1242,7 +1232,11 @@ impl Processes {
             .map(|proc| proc.pid)
             .collect();
 
-        sort_pids_by_display(&mut matching_pids, &self.cache);
+        sort_pids_by_display(
+            &mut matching_pids,
+            &self.cache,
+            self.sort_column, self.sort_order,
+        );
 
         matching_pids
             .into_iter()
@@ -1319,18 +1313,19 @@ impl Processes {
                 rows: Vec::new()
             }).unwrap()
         } else {
-            if let Err(e) = self.collect_processes() {
-                let default_err = ProcessesResponse {
-                    paused: self.paused,
-                    added: Vec::new(), removed: Vec::new(),
-                    rows: Vec::new()
-                };
+            let (added_pids, removed) = match self.collect_processes() {
+                Ok(changes) => changes,
+                Err(e) => {
+                    let default_err = ProcessesResponse {
+                        paused: self.paused,
+                        added: Vec::new(), removed: Vec::new(),
+                        rows: Vec::new()
+                    };
 
-                report_error(3, e.message());
-                return serde_json::to_string(&default_err).unwrap();
-            }
-
-            let (added_pids, removed) = self.sync_sent_processes();
+                    report_error(3, e.message());
+                    return serde_json::to_string(&default_err).unwrap();
+                }
+            };
             let added: Vec<_> = added_pids
                 .iter()
                 .filter_map(|pid| self.cache.get(pid).map(get_process_base_info))
@@ -1348,35 +1343,57 @@ impl Processes {
     }
 
     #[qslot]
+    pub fn toggle_expand(&mut self, pid: u32) -> String {
+        if self.search_filter.trim().is_empty() && self.children_by_parent.contains_key(&pid) {
+            if !self.expanded_pids.remove(&pid) {
+                self.expanded_pids.insert(pid);
+            }
+            self.rebuild_visible_rows();
+        }
+
+        self.rows_only_response()
+    }
+
+
+    #[qslot]
     pub fn filter_by_name(&mut self, name: String) -> String {
         self.search_filter = name;
-
-        let filtered_data = ProcessesResponse {
-            paused: self.paused,
-            added: Vec::new(), removed: Vec::new(),
-            rows: self.build_rows()
-        };
-
-        serde_json::to_string(&filtered_data).unwrap_or_else(|_| String::from("{}"))
+        self.rows_only_response()
     }
 
     #[qslot]
-    pub fn kill_process(&mut self, _pid: u32) {
+    pub fn sort_by(&mut self, column_label: String) -> String {
+        if let Some(column) = SortColumn::from_label(&column_label) {
+            if self.sort_column == column {
+                self.sort_order = !self.sort_order;
+            } else {
+                self.sort_column = column;
+                self.sort_order = !column.default_ascending();
+            }
+            self.sort_hierarchy();
+        }
+
+        self.rows_only_response()
+    }
+
+
+    #[qslot]
+    pub fn kill_process(&mut self, pid: u32) {
         todo!()
     }
 
     #[qslot]
-    pub fn open_process_location(&self, _pid: u32) {
+    pub fn open_process_location(&self, pid: u32) {
         todo!()
     }
 
     #[qslot]
-    pub fn search_online(&self, _pid: u32) {
+    pub fn search_online(&self, pid: u32) {
         todo!()
     }
 
     #[qslot]
-    pub fn open_properties(&mut self, _pid: u32) {
+    pub fn open_properties(&mut self, pid: u32) {
         todo!()
     }
 }

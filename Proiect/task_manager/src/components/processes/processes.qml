@@ -13,7 +13,14 @@ Item {
 
     property bool groupByType: AppState.settings.group_by_type
     property int refreshIntervalMs: Processes.refresh_speed_ms()
+
     property var processGroups: []
+    property var processMeta: ({}) 
+    property int visibleEntriesCount: 0
+
+    property string sortColumn: "processName"
+    property bool sortDescending: false
+
 
     property var summaryMetrics: [
         { key: "cpu",     total: "25.4%", label: "CPU %",          color: Theme.cpuColor },
@@ -26,19 +33,6 @@ Item {
     signal searchOnlineRequested(string appName)
     signal propertiesRequested(string executablePath)
 
-    readonly property int visibleEntriesCount: {
-        var total = 0
-        for (var g = 0; g < processGroups.length; g++) {
-            var procs = processGroups[g].processes
-
-            for (var p = 0; p < procs.length; p++) {
-                total += 1
-                if (procs[p].expanded && procs[p].children) 
-                    total += procs[p].children.length
-            }
-        }
-        return total
-    }
 
     // Listă grupată sau plată în funcție de checkbox-ul "Group by type"
     readonly property var effectiveGroups: {
@@ -51,26 +45,6 @@ Item {
         return [{ title: "", processes: flat }]
     }
 
-    function toggleProcessExpanded(groupIdx, procIdx) {
-        var copy = JSON.parse(JSON.stringify(processGroups))
-        if (groupByType)
-            copy[groupIdx].processes[procIdx].expanded = !copy[groupIdx].processes[procIdx].expanded
-        else {
-            var cursor = 0
-            for (var g = 0; g < copy.length; g++) {
-                for (var p = 0; p < copy[g].processes.length; p++) {
-                    if (cursor === procIdx) {
-                        copy[g].processes[p].expanded = !copy[g].processes[p].expanded
-                        processGroups = copy
-                        return
-                    }
-                    cursor++
-                }
-            }
-        }
-        processGroups = copy
-    }
-
     function buildRowMetrics(proc) {
         return [
             { value: proc.cpu, ratio: proc.cpuRatio, color: Theme.cpuColor },
@@ -80,11 +54,91 @@ Item {
     }
 
 
-    function applyProcessesJson(jsonStr) {
+    function applyProcessesJson(jsonStr, isAutoRefresh) {
         if (!jsonStr) return
 
-        root.processGroups = JSON.parse(jsonStr)
+        var resp
+        try {
+            resp = JSON.parse(jsonStr)
+        } catch (e) {
+            console.warn("Invalid processes JSON:", e)
+            return
+        }
+
+        if (isAutoRefresh && resp.paused) return
+
+        var meta = root.processMeta
+
+        if (resp.removed) {
+            for (var i = 0; i < resp.removed.length; i++)
+                delete meta[resp.removed[i]]
+        }
+
+        if (resp.added) 
+            for (var j = 0; j < resp.added.length; j++) {
+                var base = resp.added[j]
+                meta[base.pid] = base
+            }
+        
+        root.processMeta = meta
+
+        var rows = resp.rows || []
+        var appsCount = 0, bgCount = 0
+
+        for (var k = 0; k < rows.length; k++) {
+            var r = rows[k]
+            var info = meta[r.pid] || {}
+            var group = r.group || "Background processes"
+
+            if (group === "Apps") appsCount++
+            else bgCount++
+
+            var item = {
+                pid: r.pid,
+                depth: r.depth, childCount: r.childCount,
+                isExpanded: r.isExpanded, group: group,
+
+                appName: info.appName || info.processName || ("PID " + r.pid),
+                processName: info.processName || "",
+                description: info.description || "",
+                path: info.path || "",
+                iconSource: info.iconSource || "",
+                iconKind: "service", iconColor: "#394867",
+
+                cpu: (r.cpu || 0).toFixed(1) + "%", cpuRatio: r.cpuRatio || 0,
+                ram: (r.ramMb || 0).toFixed(0), ramRatio: r.ramRatio || 0,
+                net: (r.netMbps || 0).toFixed(0), etRatio: r.netRatio || 0
+            }
+
+            if (k < processesModel.count) processesModel.set(k, item)
+            else processesModel.append(item)
+        }
+
+        if (processesModel.count > rows.length)
+            processesModel.remove(rows.length, processesModel.count - rows.length)
+
+        root.appsCount = appsCount
+        root.backgroundCount = bgCount
+        root.visibleEntriesCount = rows.length
     }
+
+
+    function requestSort(columnKey) {
+        if (root.sortColumn === columnKey) root.sortDescending = !root.sortDescending
+        else {
+            root.sortColumn = columnKey
+            root.sortDescending = (columnKey === "cpu" || columnKey === "ram" || columnKey === "network")
+        }
+        root.applyProcessesJson(Processes.sort_by(columnKey), false)
+    }
+
+
+    ListModel {
+        id: processesModel
+    }
+
+    property int appsCount: 0
+    property int backgroundCount: 0
 
 
     Timer {
@@ -92,7 +146,7 @@ Item {
         running: root.refreshIntervalMs > 0 && root.visible
         repeat: true
         triggeredOnStart: true
-        onTriggered: root.applyProcessesJson(Processes.refresh_processes())
+        onTriggered: root.applyProcessesJson(Processes.refresh_processes(), true)
     }
 
 
@@ -171,205 +225,182 @@ Item {
                     Item { Layout.preferredWidth: 40; Layout.fillHeight: true }
                     Item { Layout.preferredWidth: 24; Layout.fillHeight: true }
 
-                    Text {
-                        Layout.fillWidth: true; Layout.preferredWidth: 142
-                        text: "App name"
-                        font.family: Theme.fontSans
-                        font.pixelSize: Theme.fsBase
-                        font.weight: Font.DemiBold
-                        color: Theme.primaryText
-                    }
+                    SortableHeader {
+    Layout.fillWidth: true; Layout.preferredWidth: 142
+    label: "App name"
+    columnKey: "name"
+}
 
-                    Text {
-                        Layout.fillWidth: true; Layout.preferredWidth: 255
-                        text: "Path"
-                        font.family: Theme.fontSans
-                        font.pixelSize: Theme.fsBase
-                        font.weight: Font.DemiBold
-                        color: Theme.primaryText
-                    }
+SortableHeader {
+    Layout.fillWidth: true; Layout.preferredWidth: 255
+    label: "Path"
+    columnKey: "path"
+}
 
-                    Text {
-                        Layout.fillWidth: true; Layout.preferredWidth: 143
-                        text: "Process name"
-                        font.family: Theme.fontSans
-                        font.pixelSize: Theme.fsBase
-                        font.weight: Font.DemiBold
-                        color: Theme.primaryText
-                    }
+SortableHeader {
+    Layout.fillWidth: true; Layout.preferredWidth: 143
+    label: "Process name"
+    columnKey: "processName"
+}
 
-                    Text {
-                        Layout.fillWidth: true; Layout.preferredWidth: 158
-                        text: "Description"
-                        font.family: Theme.fontSans
-                        font.pixelSize: Theme.fsBase
-                        font.weight: Font.DemiBold
-                        color: Theme.primaryText
-                    }
+SortableHeader {
+    Layout.fillWidth: true; Layout.preferredWidth: 158
+    label: "Description"
+    columnKey: "description"
+}
 
-                    Repeater {
-                        model: root.summaryMetrics
-                        delegate: Item {
-                            required property var modelData
-                            required property int index
+                Repeater {
+                    model: root.summaryMetrics
+                    delegate: Item {
+                        id: metricHdr
+                        required property var modelData
+                        required property int index
 
-                            Layout.fillWidth: true; Layout.preferredHeight: 60
-                            Layout.preferredWidth: index === 0 ? 81 : (index === 1 ? 94 : 97)
+                        Layout.fillWidth: true; Layout.fillHeight: true
+                        Layout.preferredWidth: index === 0 ? 81 : (index === 1 ? 94 : 97)
 
-                            Column {
+                        Rectangle {
+                            anchors.fill: parent
+                            anchors.topMargin: 8; anchors.bottomMargin: 4
+                            radius: Theme.sp2
+                            color: Theme.expandedRowBg
+                            visible: metricMouse.containsMouse
+                        }
+
+                        Column {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 2
+
+                            Text {
                                 anchors.right: parent.right
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 2
+                                text: metricHdr.modelData.total
+                                font.family: Theme.fontSans
+                                font.pixelSize: Theme.fsMetricTotal
+                                font.weight: Font.DemiBold
+                                color: Theme.primaryText
+                            }
+
+                            Row {
+                                anchors.right: parent.right
+                                spacing: 6
+
+                                Rectangle {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 6; height: 6
+                                    radius: 3
+                                    color: metricHdr.modelData.color
+                                }
 
                                 Text {
-                                    anchors.right: parent.right
-                                    text: modelData.total
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: metricHdr.modelData.label
                                     font.family: Theme.fontSans
-                                    font.pixelSize: Theme.fsMetricTotal
-                                    font.weight: Font.DemiBold
+                                    font.pixelSize: Theme.fsSmall
+                                    font.weight: Font.Medium
                                     color: Theme.primaryText
                                 }
 
-                                Row {
-                                    anchors.right: parent.right
-                                    spacing: 8
-
-                                    Rectangle {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        width: 6; height: 6
-                                        radius: 3
-                                        color: modelData.color
-                                    }
-
-                                    Text {
-                                        text: modelData.label
-                                        font.family: Theme.fontSans
-                                        font.pixelSize: Theme.fsSmall
-                                        font.weight: Font.Medium
-                                        color: Theme.primaryText
-                                    }
+                                SortArrows {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    active: root.sortColumn === metricHdr.modelData.key
+                                    descending: root.sortDescending
                                 }
                             }
                         }
+
+                        MouseArea {
+                            id: metricMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.requestSort(metricHdr.modelData.key)
+                        }
                     }
+                }
                 }
             }
 
             // Corpul tabelului
-            Flickable {
-                id: tableFlickable
+            ListView {
+                id: tableListView
                 Layout.fillWidth: true; Layout.fillHeight: true
-                contentWidth: width; contentHeight: tableColumn.implicitHeight
-                clip: true
+                clip: true; reuseItems: true
                 boundsBehavior: Flickable.StopAtBounds
+                spacing: 0
+                cacheBuffer: 440
+
+                model: processesModel
+
+                section.property: root.groupByType ? "group" : ""
+                section.criteria: ViewSection.FullString
+                section.labelPositioning: ViewSection.InlineLabels | ViewSection.CurrentLabelAtStart
+                section.delegate: Rectangle {
+                    id: sectionRoot
+                    required property string section
+
+                    width: ListView.view ? ListView.view.width : 0
+                    height: 36
+                    color: Theme.groupHeaderBg
+
+                    Rectangle {
+                        anchors.top: parent.top
+                        width: parent.width; height: 1
+                        color: Theme.rowDivider
+                    }
+
+                    Row {
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.left: parent.left; anchors.leftMargin: 24
+                        spacing: 12
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: sectionRoot.section
+                            font.family: Theme.fontSans; font.pixelSize: Theme.fsSmall; font.weight: Font.DemiBold
+                            color: Theme.primaryText
+                        }
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: sectionRoot.section === "Apps" ? root.appsCount : root.backgroundCount
+                            font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.Normal
+                            color: Theme.primaryText
+                        }
+                    }
+                }
+
+                delegate: ProcessRow {
+                    required property var model
+                    required property int index
+
+                    width: ListView.view ? ListView.view.width : 0
+                    pid: model.pid
+                    depth: model.depth; isChild: model.depth > 0
+                    hasChildren: model.childCount > 0; isExpanded: model.isExpanded
+                    rowIndex: index
+
+                    appName: model.appName
+                    path: model.path
+                    processName: model.processName
+                    description: model.description
+                    iconSource: model.iconSource
+                    iconKind: model.iconKind
+                    iconColor: model.iconColor
+
+                    cpuText: model.cpu; cpuRatio: model.cpuRatio
+                    ramText: model.ram; ramRatio: model.ramRatio
+                    netText: model.net; netRatio: model.netRatio
+
+                    onToggleExpand: root.applyProcessesJson(Processes.toggle_expand(pid), false)
+                    onRightClicked: (item) => {
+                        root.contextProcess = item
+                        processContextMenu.popup()
+                    }
+                }
 
                 ScrollBar.vertical: ScrollBar {
                     policy: ScrollBar.AsNeeded
-                }
-
-                Column {
-                    id: tableColumn
-                    width: tableFlickable.width
-                    spacing: 0
-
-                    Repeater {
-                        model: root.effectiveGroups
-                        delegate: Column {
-                            id: groupDelegate
-                            required property var modelData
-                            required property int index
-                            readonly property int groupIndex: index
-
-                            width: tableColumn.width
-                            spacing: 0
-
-                            // Header-ul grupului 
-                            Rectangle {
-                                visible: root.groupByType && groupDelegate.modelData.title !== ""
-                                width: parent.width; height: 36
-                                color: Theme.groupHeaderBg
-
-                                Rectangle {
-                                    anchors.top: parent.top
-                                    width: parent.width; height: 1
-                                    color: Theme.rowDivider
-                                }
-
-                                Row {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    anchors.left: parent.left; anchors.leftMargin: 24
-                                    spacing: 12
-
-                                    Text {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: groupDelegate.modelData.title
-                                        font.family: Theme.fontSans
-                                        font.pixelSize: Theme.fsSmall
-                                        font.weight: Font.DemiBold
-                                        color: Theme.primaryText
-                                    }
-
-                                    Text {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: groupDelegate.modelData.processes ? groupDelegate.modelData.processes.length : 0
-                                        font.family: Theme.fontSans
-                                        font.pixelSize: 14
-                                        font.weight: Font.Normal
-                                        color: Theme.primaryText
-                                    }
-                                }
-                            }
-
-                            // Rândurile proceselor din grup
-                            Repeater {
-                                model: groupDelegate.modelData.processes
-                                delegate: Column {
-                                    id: procBlock
-                                    required property var modelData
-                                    required property int index
-                                    readonly property int procIndex: index
-                                    readonly property bool hasChildren: Boolean(modelData.children && modelData.children.length > 0)
-
-                                    width: groupDelegate.width
-                                    spacing: 0
-
-                                    ProcessRow {
-                                        width: parent.width
-                                        processItem: procBlock.modelData
-                                        isChild: false
-                                        hasChildren: procBlock.hasChildren
-                                        isExpanded: Boolean(procBlock.modelData.expanded)
-                                        rowIndex: procBlock.procIndex
-                                        onToggleExpand: root.toggleProcessExpanded(groupDelegate.groupIndex, procBlock.procIndex)
-                                        onRightClicked: (item) => {
-                                            root.contextProcess = item
-                                            processContextMenu.popup()
-                                        }
-                                    }
-
-                                    Repeater {
-                                        model: (procBlock.hasChildren && procBlock.modelData.expanded)
-                                               ? procBlock.modelData.children : []
-                                        delegate: ProcessRow {
-                                            required property var modelData
-                                            required property int index
-
-                                            width: procBlock.width
-                                            processItem: modelData
-                                            isChild: true
-                                            hasChildren: false
-                                            isExpanded: false
-                                            rowIndex: index
-                                            onRightClicked: (item) => {
-                                                root.contextProcess = item
-                                                processContextMenu.popup()
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
@@ -401,14 +432,115 @@ Item {
 
     // 3. COMPONENTE INTERNE REUTILIZABILE
 
+    component SortArrows: Canvas {
+        id: arrows
+        property bool active: false
+        property bool descending: false
+
+        width: 10; height: 14
+
+        onActiveChanged: requestPaint()
+        onDescendingChanged: requestPaint()
+
+        onPaint: {
+            var ctx = getContext("2d")
+            ctx.clearRect(0, 0, width, height)
+            ctx.lineWidth = 1.5
+            ctx.lineCap = "round"
+            ctx.lineJoin = "round"
+
+            // Săgeată sus (ascendent)
+            ctx.beginPath()
+            ctx.strokeStyle = (arrows.active && !arrows.descending) ? Theme.accentHover : Theme.primaryText
+            ctx.globalAlpha = (arrows.active && !arrows.descending) ? 1.0 : 0.25
+            ctx.moveTo(2, 5.2)
+            ctx.lineTo(5, 2.2)
+            ctx.lineTo(8, 5.2)
+            ctx.stroke()
+
+            // Săgeată jos (descendent)
+            ctx.beginPath()
+            ctx.strokeStyle = (arrows.active && arrows.descending) ? Theme.accentHover : Theme.primaryText
+            ctx.globalAlpha = (arrows.active && arrows.descending) ? 1.0 : 0.25
+            ctx.moveTo(2, 8.8)
+            ctx.lineTo(5, 11.8)
+            ctx.lineTo(8, 8.8)
+            ctx.stroke()
+
+            ctx.globalAlpha = 1.0
+        }
+    }
+
+    component SortableHeader: Item {
+        id: hdr
+        property string label: ""
+        property string columnKey: ""
+        readonly property bool isActive: root.sortColumn === hdr.columnKey
+
+        Layout.fillHeight: true
+
+        Rectangle {
+            anchors.fill: parent
+            anchors.topMargin: 8; anchors.bottomMargin: 4
+            radius: Theme.sp2
+            color: Theme.expandedRowBg
+            visible: hdrMouse.containsMouse
+        }
+
+        Row {
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 6
+
+            Text {
+                width: Math.min(implicitWidth, Math.max(0, hdr.width - 18))
+                anchors.verticalCenter: parent.verticalCenter
+                text: hdr.label
+                elide: Text.ElideRight
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fsBase
+                font.weight: Font.DemiBold
+                color: Theme.primaryText
+            }
+
+            SortArrows {
+                anchors.verticalCenter: parent.verticalCenter
+                active: hdr.isActive
+                descending: root.sortDescending
+            }
+        }
+
+        MouseArea {
+            id: hdrMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.requestSort(hdr.columnKey)
+        }
+    }
+
     component ProcessRow: Rectangle {
         id: rowRoot
-        property var processItem
-        property bool isChild: false
-        property bool hasChildren: false
-        property bool isExpanded: false
+        property int pid: 0
+        property int depth: 0; property bool isExpanded: false
+        property bool isChild: false; property bool hasChildren: false
         property bool hasBar: Window.width >= 1460
         property int rowIndex: 0
+
+        property string appName: ""
+        property string path: ""
+        property string processName: ""
+        property string description: ""
+        property string iconSource: ""
+        property string iconKind: "service"
+        property color iconColor: "#394867"
+
+        property string cpuText: ""
+        property real cpuRatio: 0
+        property string ramText: ""
+        property real ramRatio: 0
+        property string netText: ""
+        property real netRatio: 0
 
         signal toggleExpand()
         signal rightClicked(var item)
@@ -434,7 +566,13 @@ Item {
             hoverEnabled: true
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             onClicked: (mouse) => {
-                if (mouse.button === Qt.RightButton) rowRoot.rightClicked(rowRoot.processItem)
+                if (mouse.button === Qt.RightButton) {
+                    rowRoot.rightClicked({
+                        pid: rowRoot.pid,
+                        path: rowRoot.path,
+                        appName: rowRoot.appName
+                    })
+                }
             }
         }
 
@@ -445,9 +583,28 @@ Item {
 
             Item {
                 Layout.preferredWidth: Theme.sp8; Layout.fillHeight: true
+                Layout.leftMargin: rowRoot.depth > 1 ? (rowRoot.depth - 1) * 16 : 0
+
+                Item {
+                    visible: rowRoot.isChild
+                    anchors.fill: parent
+
+                    Rectangle {
+                        x: 19; y: 0
+                        width: 1; height: parent.height
+                        color: Theme.accentHover
+                        opacity: Theme.levelTreeGuide
+                    }
+                    Rectangle {
+                        x: 19; y: 21
+                        width: 11; height: 1
+                        color: Theme.accentHover
+                        opacity: Theme.levelTreeGuide
+                    }
+                }
 
                 Rectangle {
-                    visible: !rowRoot.isChild && rowRoot.hasChildren
+                    visible: rowRoot.hasChildren
                     anchors.centerIn: parent
                     width: Theme.sp8; height: Theme.sp8
                     radius: Theme.sp2
@@ -481,37 +638,19 @@ Item {
                         onClicked: rowRoot.toggleExpand()
                     }
                 }
-
-                Item {
-                    visible: rowRoot.isChild
-                    anchors.fill: parent
-
-                    Rectangle {
-                        x: 19; y: 0
-                        width: 1; height: parent.height
-                        color: Theme.accentHover
-                        opacity: Theme.levelTreeGuide
-                    }
-                    Rectangle {
-                        x: 19; y: 21
-                        width: 11; height: 1
-                        color: Theme.accentHover
-                        opacity: Theme.levelTreeGuide
-                    }
-                }
             }
 
             AppIconBadge {
                 Layout.preferredWidth: 24; Layout.preferredHeight: 24
                 opacity: rowRoot.isChild ? Theme.levelChildIcon : 1.0
-                iconSource: rowRoot.processItem.iconSource
-                iconKind: rowRoot.processItem.iconKind
-                badgeColor: rowRoot.processItem.iconColor
+                iconSource: rowRoot.iconSource
+                iconKind: rowRoot.iconKind
+                badgeColor: rowRoot.iconColor
             }
 
             Text {
                 Layout.fillWidth: true; Layout.preferredWidth: 142
-                text: rowRoot.processItem.appName
+                text: rowRoot.appName
                 elide: Text.ElideRight
                 font.family: Theme.fontSans
                 font.pixelSize: Theme.fsSmall
@@ -521,7 +660,7 @@ Item {
 
             Text {
                 Layout.fillWidth: true; Layout.preferredWidth: 255
-                text: rowRoot.processItem.path
+                text: rowRoot.path
                 elide: Text.ElideMiddle
                 opacity: Theme.levelPathText
                 font.family: Theme.fontMono
@@ -532,30 +671,35 @@ Item {
 
             Text {
                 Layout.fillWidth: true; Layout.preferredWidth: 143
-                text: rowRoot.processItem.processName
+                text: rowRoot.processName
                 elide: Text.ElideRight
-                font.family: Theme.fontMono
-                font.pixelSize: 14
-                font.weight: Font.Normal
+                font.family: Theme.fontMono; font.pixelSize: 14; font.weight: Font.Normal
                 color: Theme.primaryText
             }
 
             Text {
                 Layout.fillWidth: true; Layout.preferredWidth: 158
-                text: rowRoot.processItem.description
+                text: rowRoot.description
                 elide: Text.ElideRight
-                font.family: Theme.fontSans
-                font.pixelSize: Theme.fsSmall
-                font.weight: Font.Normal
+                font.family: Theme.fontSans; font.pixelSize: Theme.fsSmall; font.weight: Font.Normal
                 color: Theme.primaryText
             }
 
             Repeater {
-                model: root.buildRowMetrics(rowRoot.processItem)
+                model: [
+                    { color: Theme.cpuColor },
+                    { color: Theme.ramColor },
+                    { color: Theme.networkColor }
+                ]
 
                 delegate: Item {
                     required property var modelData
                     required property int index
+
+                    readonly property string metricValue: index === 0 ? rowRoot.cpuText
+                                                        : (index === 1 ? rowRoot.ramText : rowRoot.netText)
+                    readonly property real metricRatio: index === 0 ? rowRoot.cpuRatio
+                                                    : (index === 1 ? rowRoot.ramRatio : rowRoot.netRatio)
 
                     Layout.fillWidth: true; Layout.preferredHeight: 30
                     Layout.preferredWidth: index === 0 ? 81 : (index === 1 ? 94 : 97)
@@ -571,8 +715,7 @@ Item {
                             x: 8; y: 13
                             width: 50; height: 4
                             radius: 2
-                            color: modelData.color
-                            opacity: Theme.levelMeterTrack
+                            color: modelData.color; opacity: Theme.levelMeterTrack
                         }
 
                         Rectangle {
@@ -581,24 +724,20 @@ Item {
                             height: 4
                             radius: 2
                             color: modelData.color
-                            width: (modelData.ratio <= 0) ? 0
-                                : Math.max(3, Math.min(50, Math.round(50 * modelData.ratio)))
+                            width: (metricRatio <= 0) ? 0 : Math.max(3, Math.min(50, Math.round(50 * metricRatio)))
                         }
 
                         Text {
                             id: metricText
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.value
-                            font.family: Theme.fontMono
-                            font.pixelSize: 15
-                            font.weight: Font.Normal
+                            text: metricValue
+                            font.family: Theme.fontMono; font.pixelSize: 15; font.weight: Font.Normal
                             color: Theme.primaryText
                         }
                     }
                 }
             }
-        
         }
     }
 
@@ -626,9 +765,7 @@ Item {
             visible: !realIcon.visible
             anchors.centerIn: parent
             color: "#ffffff"
-            font.family: Theme.fontMono
-            font.pixelSize: 11
-            font.weight: Font.Bold
+            font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.Bold
 
             text: {
                 switch (badge.iconKind) {
