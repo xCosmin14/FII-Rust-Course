@@ -21,11 +21,15 @@ Item {
     property string sortColumn: "processName"
     property bool sortDescending: false
 
+    property real totalCpu: 0
+    property int totalRamMb: 0
+    property real totalNetMbps: 0
+
 
     property var summaryMetrics: [
-        { key: "cpu",     total: "25.4%", label: "CPU %",          color: Theme.cpuColor },
-        { key: "ram",     total: "4,030", label: Window.width > 1460 ? "RAM (MB)" : "RAM", color: Theme.ramColor },
-        { key: "network", total: "2.40",  label: Window.width > 1460 ? "Network (Mb/s)" : "Network", color: Theme.networkColor }
+        { key: "cpu",     label: "CPU %", color: Theme.cpuColor },
+        { key: "ram",     label: Window.width > 1460 ? "RAM (GB)" : "RAM", color: Theme.ramColor },
+        { key: "network", label: Window.width > 1460 ? "Network (Mb/s)" : "Network", color: Theme.networkColor }
     ]
 
     signal endTaskRequested(int pid)
@@ -67,6 +71,10 @@ Item {
 
         if (isAutoRefresh && resp.paused) return
 
+        if (resp.totalCpu !== undefined) root.totalCpu = resp.totalCpu
+        if (resp.totalRamMb !== undefined) root.totalRamMb = resp.totalRamMb
+        if (resp.totalNetMbps !== undefined) root.totalNetMbps = resp.totalNetMbps
+
         var meta = root.processMeta
 
         if (resp.removed) {
@@ -103,7 +111,8 @@ Item {
                 description: info.description || "",
                 path: info.path || "",
                 iconSource: info.iconSource || "",
-                iconKind: "service", iconColor: "#394867",
+                iconKind: "service", 
+                iconColor: info.iconSource !== "" ? "transparent" : "#394867",
 
                 cpu: (r.cpu || 0).toFixed(1) + "%", cpuRatio: r.cpuRatio || 0,
                 ram: (r.ramMb || 0).toFixed(0), ramRatio: r.ramRatio || 0,
@@ -226,28 +235,28 @@ Item {
                     Item { Layout.preferredWidth: 24; Layout.fillHeight: true }
 
                     SortableHeader {
-    Layout.fillWidth: true; Layout.preferredWidth: 142
-    label: "App name"
-    columnKey: "name"
-}
+                        Layout.fillWidth: true; Layout.preferredWidth: 142
+                        label: "App name"
+                        columnKey: "name"
+                    }
 
-SortableHeader {
-    Layout.fillWidth: true; Layout.preferredWidth: 255
-    label: "Path"
-    columnKey: "path"
-}
+                    SortableHeader {
+                        Layout.fillWidth: true; Layout.preferredWidth: 255
+                        label: "Path"
+                        columnKey: "path"
+                    }
 
-SortableHeader {
-    Layout.fillWidth: true; Layout.preferredWidth: 143
-    label: "Process name"
-    columnKey: "processName"
-}
+                    SortableHeader {
+                        Layout.fillWidth: true; Layout.preferredWidth: 143
+                        label: "Process name"
+                        columnKey: "processName"
+                    }
 
-SortableHeader {
-    Layout.fillWidth: true; Layout.preferredWidth: 158
-    label: "Description"
-    columnKey: "description"
-}
+                    SortableHeader {
+                        Layout.fillWidth: true; Layout.preferredWidth: 158
+                        label: "Description"
+                        columnKey: "description"
+                    }
 
                 Repeater {
                     model: root.summaryMetrics
@@ -255,6 +264,10 @@ SortableHeader {
                         id: metricHdr
                         required property var modelData
                         required property int index
+
+                        readonly property string metricTotal: index === 0 ? root.totalCpu.toFixed(1) + "%"
+                            : (index === 1 ? ((root.totalRamMb) / 1000).toFixed(2).toString()
+                                : root.totalNetMbps.toFixed(2))
 
                         Layout.fillWidth: true; Layout.fillHeight: true
                         Layout.preferredWidth: index === 0 ? 81 : (index === 1 ? 94 : 97)
@@ -274,7 +287,7 @@ SortableHeader {
 
                             Text {
                                 anchors.right: parent.right
-                                text: metricHdr.modelData.total
+                                text: metricHdr.metricTotal
                                 font.family: Theme.fontSans
                                 font.pixelSize: Theme.fsMetricTotal
                                 font.weight: Font.DemiBold
@@ -386,7 +399,7 @@ SortableHeader {
                     description: model.description
                     iconSource: model.iconSource
                     iconKind: model.iconKind
-                    iconColor: model.iconColor
+                    iconColor: iconKind == "service" ? model.iconColor : "transparent"
 
                     cpuText: model.cpu; cpuRatio: model.cpuRatio
                     ramText: model.ram; ramRatio: model.ramRatio

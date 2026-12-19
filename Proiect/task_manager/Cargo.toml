@@ -1,5 +1,6 @@
 [package]
 name = "task_manager"
+description = "Handsome Cosmin Nichita's Handsome Rust Task Manager"
 version = "0.1.0"
 edition = "2024"
 

@@ -54,6 +54,11 @@ use windows::Win32::Graphics::Gdi::{
 #[serde(rename_all = "camelCase")]
 pub struct ProcessesResponse<'a> {
     paused: bool,
+
+    total_cpu: f32,
+    total_ram_mb: f64,
+    total_net_mbps: f32,
+
     added: Vec<ProcessBaseInfo<'a>>,
     removed: Vec<u32>,
     rows: Vec<ProcessRefreshInfo<'a>>,
@@ -110,6 +115,20 @@ enum SortColumn {
     Description,
     Cpu, Ram, Net,
 }
+
+
+#[derive(Clone, Copy)]
+struct PhysicalMemory {
+    total_bytes: u64,
+    used_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SystemTimes {
+    idle: u64,
+    total: u64,
+}
+
 
 impl SortColumn {
     fn from_label(label: &str) -> Option<Self> {
@@ -171,8 +190,43 @@ pub struct CachedProcess {
 
     pub cpu: f32, pub cpu_ratio: f32,
     pub ram_mb: f32, pub ram_ratio: f32,
-    pub net_mbps: f32, pub net_ratio: f32,
+    pub net_mbps: f32, pub net_ratio: f32
 }
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubtreeMetrics {
+    pub cpu: f32, pub cpu_ratio: f32,
+    pub ram_mb: f32, pub ram_ratio: f32,
+    pub net_mbps: f32, pub net_ratio: f32
+}
+
+impl SubtreeMetrics {
+    fn from_proc(p: &CachedProcess) -> Self {
+        Self {
+            cpu: p.cpu, cpu_ratio: p.cpu_ratio,
+            ram_mb: p.ram_mb, ram_ratio: p.ram_ratio,
+            net_mbps: p.net_mbps, net_ratio: p.net_ratio
+        }
+    }
+
+    fn add_assign(&mut self, other: Self) {
+        self.cpu += other.cpu;
+        self.cpu_ratio += other.cpu_ratio;
+        self.ram_mb += other.ram_mb;
+        self.ram_ratio += other.ram_ratio;
+        self.net_mbps += other.net_mbps;
+        self.net_ratio += other.net_ratio;
+    }
+
+    fn clamped(mut self) -> Self {
+        self.cpu = self.cpu.clamp(0.0, 100.0);
+        self.cpu_ratio = (self.cpu / 100.0).clamp(0.0, 1.0);
+        self.ram_ratio = self.ram_ratio.clamp(0.0, 1.0);
+        self.net_ratio = self.net_ratio.clamp(0.0, 1.0);
+        self
+    }
+}
+
 
 impl Default for CachedProcess {
     fn default() -> Self {
@@ -189,15 +243,11 @@ impl Default for CachedProcess {
 
             creation_time: CREATION_TIME_UNKNOWN,
             prev_kernel_time: 0,
-            prev_user_time: 0,
-            prev_system_time: 0,
+            prev_user_time: 0, prev_system_time: 0,
 
-            cpu: 0.0,
-            cpu_ratio: 0.0,
-            ram_mb: 0.0,
-            ram_ratio: 0.0,
-            net_mbps: 0.0,
-            net_ratio: 0.0,
+            cpu: 0.0, cpu_ratio: 0.0,
+            ram_mb: 0.0, ram_ratio: 0.0,
+            net_mbps: 0.0, net_ratio: 0.0
         }
     }
 }
@@ -313,13 +363,17 @@ pub struct Processes {
 
     expanded_pids: HashSet<u32>,
     children_by_parent: HashMap<u32, Vec<u32>>,
+    subtree_totals: HashMap<u32, SubtreeMetrics>,
     visible_rows: Vec<ProcessTreeRow>,
     roots: Vec<u32>,
 
     search_filter: String,
-    sort_column: SortColumn, sort_order: bool, //0 - asc, 1 - desc
+    sort_column: SortColumn, sort_order: bool, // 0 - asc, 1 - desc
     refresh_speed_ms: u16,
     paused: bool,
+    prev_system_times: Option<SystemTimes>,
+
+    total_cpu: f32, total_ram_mb: f64, total_net: f32
 }
 
 impl Default for Processes {
@@ -329,6 +383,7 @@ impl Default for Processes {
             exe_cache: HashMap::with_capacity(INITIAL_EXE_CAPACITY),
             expanded_pids: HashSet::new(),
             children_by_parent: HashMap::with_capacity(INITIAL_PROCESS_CAPACITY),
+            subtree_totals: HashMap::with_capacity(INITIAL_PROCESS_CAPACITY),
             visible_rows: Vec::with_capacity(INITIAL_PROCESS_CAPACITY),
             roots: Vec::with_capacity(64),
 
@@ -336,6 +391,9 @@ impl Default for Processes {
             sort_column: SortColumn::ProcessName, sort_order: false,
             refresh_speed_ms: 1000,
             paused: false,
+
+            prev_system_times: None,
+            total_cpu: 0.0, total_ram_mb: 0.0, total_net: 0.0
         }
     }
 }
@@ -503,7 +561,7 @@ fn collect_visible_window_pids() -> HashSet<u32> {
     pids
 }
 
-fn read_system_time() -> Option<u64> {
+fn read_system_time() -> Option<SystemTimes> {
     let mut global_system_idle_time = FILETIME::default();
     let mut global_system_user_time = FILETIME::default();
     let mut global_system_kernel_time = FILETIME::default();
@@ -521,12 +579,13 @@ fn read_system_time() -> Option<u64> {
         return None;
     }
 
+    let idle = filetime_to_u64(global_system_idle_time);
     let total = filetime_to_u64(global_system_kernel_time)
         .saturating_add(filetime_to_u64(global_system_user_time));
-    (total > 0).then_some(total)
+    (total > 0).then_some(SystemTimes { idle, total })
 }
 
-fn read_total_physical_memory() -> u64 {
+fn read_physical_memory() -> Option<PhysicalMemory> {
     let mut memory_status = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -534,10 +593,13 @@ fn read_total_physical_memory() -> u64 {
 
     if unsafe { GlobalMemoryStatusEx(&mut memory_status) }.is_err() {
         report_error(4, String::from("Can't read global RAM usage"));
-        return 0;
+        return None;
     }
 
-    memory_status.ullTotalPhys
+    let total_bytes = memory_status.ullTotalPhys;
+    let used_bytes = total_bytes.saturating_sub(memory_status.ullAvailPhys);
+
+    Some(PhysicalMemory {total_bytes, used_bytes })
 }
 
 fn open_process(pid: u32) -> Option<OwnedHandle> {
@@ -658,6 +720,29 @@ fn make_top_down_bgra_bmi(width: i32, height: i32) -> Option<BITMAPINFO> {
     };
     Some(bmi)
 }
+
+fn compute_subtree(
+    pid: u32,
+    cache: &HashMap<u32, CachedProcess>,
+    children_by_parent: &HashMap<u32, Vec<u32>>,
+    totals: &mut HashMap<u32, SubtreeMetrics>,
+) -> SubtreeMetrics {
+    let mut acc = cache
+        .get(&pid)
+        .map(SubtreeMetrics::from_proc)
+        .unwrap_or_default();
+
+    if let Some(children) = children_by_parent.get(&pid) {
+        for &child_pid in children {
+            acc.add_assign(compute_subtree(child_pid, cache, children_by_parent, totals));
+        }
+    }
+
+    let total = acc.clamped();
+    totals.insert(pid, total);
+    total
+}
+
 
 unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let mut raw_icon_info = ICONINFO::default();
@@ -999,7 +1084,9 @@ fn cmp_ascii_ignore_case(a: &str, b: &str) -> Ordering {
         .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
-fn sort_pids_by_display(pids: &mut [u32], cache: &HashMap<u32, CachedProcess>, column: SortColumn, order: bool) {
+fn sort_pids_by_display(pids: &mut [u32], cache: &HashMap<u32, CachedProcess>, 
+    totals: Option<&HashMap<u32, SubtreeMetrics>>,
+    column: SortColumn, order: bool) {
     pids.sort_unstable_by(|a, b| {
         let pa = &cache[a];
         let pb = &cache[b];
@@ -1012,9 +1099,21 @@ fn sort_pids_by_display(pids: &mut [u32], cache: &HashMap<u32, CachedProcess>, c
             SortColumn::Pid => pa.pid.cmp(&pb.pid),
             SortColumn::Path => cmp_ascii_ignore_case(&pa.path, &pb.path),
             SortColumn::Description => cmp_ascii_ignore_case(&pa.description, &pb.description),
-            SortColumn::Cpu => pa.cpu.total_cmp(&pb.cpu),
-            SortColumn::Ram => pa.ram_mb.total_cmp(&pb.ram_mb),
-            SortColumn::Net => pa.net_mbps.total_cmp(&pb.net_mbps),
+            SortColumn::Cpu => {
+                let ca = totals.and_then(|t| t.get(a)).map_or(pa.cpu, |m| m.cpu);
+                let cb = totals.and_then(|t| t.get(b)).map_or(pb.cpu, |m| m.cpu);
+                ca.total_cmp(&cb)
+            }
+            SortColumn::Ram => {
+                let ra = totals.and_then(|t| t.get(a)).map_or(pa.ram_mb, |m| m.ram_mb);
+                let rb = totals.and_then(|t| t.get(b)).map_or(pb.ram_mb, |m| m.ram_mb);
+                ra.total_cmp(&rb)
+            }
+            SortColumn::Net => {
+                let na = totals.and_then(|t| t.get(a)).map_or(pa.net_mbps, |m| m.net_mbps);
+                let nb = totals.and_then(|t| t.get(b)).map_or(pb.net_mbps, |m| m.net_mbps);
+                na.total_cmp(&nb)
+            }
         };
         let col_ord = if order { col_ord.reverse() } else { col_ord };
 
@@ -1058,13 +1157,41 @@ fn append_subtree(
 
 
 impl Processes {
-    /// Întoarce `(added, removed)`: PID-urile apărute sau reciclate și cele dispărute în acest tick.
+    fn update_total_cpu(&mut self, current: SystemTimes) {
+        if let Some(prev) = self.prev_system_times {
+            let delta_total = current.total.saturating_sub(prev.total);
+            if delta_total > 0 {
+                let delta_idle = current.idle.saturating_sub(prev.idle);
+                let delta_busy = delta_total.saturating_sub(delta_idle);
+                let cpu_pct = (delta_busy as f64 / delta_total as f64) * 100.0;
+                self.total_cpu = cpu_pct.clamp(0.0, 100.0) as f32;
+            }
+        }
+
+        self.prev_system_times = Some(current);
+    }
+
     pub fn collect_processes(&mut self) -> Result<(Vec<u32>, Vec<u32>)> {
         let entries = read_snapshot(self.cache.len())?;
         let seen_pids: HashSet<u32> = entries.iter().map(|e| e.pid).collect();
 
-        let current_system_time = read_system_time();
-        let total_phys = read_total_physical_memory();
+        let system_times = read_system_time();
+        if let Some(curr) = system_times {
+            self.update_total_cpu(curr);
+        }
+        let current_system_time = system_times.map(|t| t.total);
+
+        let total_phys = match read_physical_memory() {
+            Some(mem) => {
+                let used_mb = mem.used_bytes as f64 / (1024.0 * 1024.0);
+                if self.total_ram_mb != used_mb {
+                    self.set_total_ram_mb(used_mb);
+                }
+                mem.total_bytes
+            }
+            None => 0,
+        };
+
         let visible_window_pids = collect_visible_window_pids();
 
         let mut added = Vec::new();
@@ -1126,13 +1253,13 @@ impl Processes {
             if let Some(parent) = self
                 .cache
                 .get(&proc.parent_pid)
+                .filter(|p| is_valid_parent(proc, p))
                 .filter(|p| {
-                    !p.process_name.eq_ignore_ascii_case("explorer.exe") ||
-                    proc.process_name.eq_ignore_ascii_case("explorer.exe")
-                })
-            {
-                parent_of.insert(pid, parent.pid);
-            }
+                    !p.process_name.eq_ignore_ascii_case("explorer.exe")
+                        || proc.process_name.eq_ignore_ascii_case("explorer.exe")
+                }) {
+                    parent_of.insert(pid, parent.pid);
+                }
         }
 
         for &pid in self.cache.keys() {
@@ -1160,22 +1287,30 @@ impl Processes {
             }
         }
 
+        self.subtree_totals.clear();
+        for &root_pid in &self.roots {
+            compute_subtree(
+                root_pid,
+                &self.cache,
+                &self.children_by_parent,
+                &mut self.subtree_totals,
+            );
+        }
+
         self.sort_hierarchy();
     }
 
     pub fn sort_hierarchy(&mut self) {
         sort_pids_by_display(
-            &mut self.roots,
-            &self.cache,
-            self.sort_column,
-            self.sort_order,
+            &mut self.roots, &self.cache,
+            Some(&self.subtree_totals),
+            self.sort_column, self.sort_order,
         );
         for children in self.children_by_parent.values_mut() {
             sort_pids_by_display(
-                children,
-                &self.cache,
-                self.sort_column,
-                self.sort_order,
+                children, &self.cache,
+                Some(&self.subtree_totals),
+                self.sort_column, self.sort_order,
             );
         }
 
@@ -1198,6 +1333,11 @@ impl Processes {
     fn rows_only_response(&self) -> String {
         let response = ProcessesResponse {
             paused: self.paused,
+
+            total_cpu: self.total_cpu,
+            total_ram_mb: self.total_ram_mb,
+            total_net_mbps: self.total_net,
+
             added: Vec::new(),
             removed: Vec::new(),
             rows: self.build_rows(),
@@ -1213,9 +1353,12 @@ impl Processes {
                 .visible_rows
                 .iter()
                 .filter_map(|row| {
-                    self.cache
-                        .get(&row.pid)
-                        .map(|proc| get_process_refresh_info(proc, row))
+                    self.cache.get(&row.pid).map(|proc| {
+                        let totals = (row.child_count > 0)
+                            .then(|| self.subtree_totals.get(&row.pid))
+                            .flatten();
+                        get_process_refresh_info(proc, row, totals)
+                    })
                 })
                 .collect();
         }
@@ -1233,9 +1376,8 @@ impl Processes {
             .collect();
 
         sort_pids_by_display(
-            &mut matching_pids,
-            &self.cache,
-            self.sort_column, self.sort_order,
+            &mut matching_pids, &self.cache, None, 
+            self.sort_column, self.sort_order
         );
 
         matching_pids
@@ -1247,7 +1389,7 @@ impl Processes {
                         depth: 0, child_count: 0,
                         is_expanded: false,
                     };
-                    get_process_refresh_info(proc, &flat_row)
+                    get_process_refresh_info(proc, &flat_row, None)
                 })
             })
             .collect()
@@ -1267,22 +1409,31 @@ fn get_process_base_info(proc: &CachedProcess) -> ProcessBaseInfo<'_> {
 
 fn get_process_refresh_info<'a>(
     proc: &'a CachedProcess, row: &ProcessTreeRow,
+    totals: Option<&SubtreeMetrics>
 ) -> ProcessRefreshInfo<'a> {
+    let m = totals
+        .copied()
+        .unwrap_or_else(|| SubtreeMetrics::from_proc(proc));
+
     ProcessRefreshInfo {
         pid: proc.pid,
         depth: row.depth.min(u8::MAX as u16) as u8,
         child_count: row.child_count.min(u8::MAX as usize) as u8,
         is_expanded: row.is_expanded,
         group: &proc.group,
-        cpu: proc.cpu, cpu_ratio: proc.cpu_ratio,
-        ram_mb: proc.ram_mb.round().max(0.0) as u32, ram_ratio: proc.ram_ratio,
-        net_mbps: proc.net_mbps.round().max(0.0) as u16, net_ratio: proc.net_ratio,
+        cpu: m.cpu, cpu_ratio: m.cpu_ratio,
+        ram_mb: m.ram_mb.round().max(0.0) as u32, ram_ratio: m.ram_ratio,
+        net_mbps: m.net_mbps.round().max(0.0) as u16, net_ratio: m.net_ratio
     }
 }
 
 
 #[qobject(Singleton)]
 impl Processes {
+    fn set_total_ram_mb(&mut self, amt: f64) {
+        self.total_ram_mb = amt;
+    }
+
     #[qslot]
     pub fn set_refresh_speed(&mut self, speed_label: String) {
         match RefreshSpeed::from_label(&speed_label).interval_ms() {
@@ -1309,6 +1460,11 @@ impl Processes {
         if self.paused {
             serde_json::to_string(&ProcessesResponse {
                 paused: true,
+
+                total_cpu: self.total_cpu,
+                total_ram_mb: self.total_ram_mb,
+                total_net_mbps: self.total_net,
+
                 added: Vec::new(), removed: Vec::new(),
                 rows: Vec::new()
             }).unwrap()
@@ -1318,6 +1474,11 @@ impl Processes {
                 Err(e) => {
                     let default_err = ProcessesResponse {
                         paused: self.paused,
+
+                        total_cpu: self.total_cpu,
+                        total_ram_mb: self.total_ram_mb,
+                        total_net_mbps: self.total_net,
+
                         added: Vec::new(), removed: Vec::new(),
                         rows: Vec::new()
                     };
@@ -1334,6 +1495,11 @@ impl Processes {
 
             let final_proc = ProcessesResponse {
                 paused: false,
+
+                total_cpu: self.total_cpu,
+                total_ram_mb: self.total_ram_mb,
+                total_net_mbps: self.total_net,
+
                 added, removed,
                 rows
             };
