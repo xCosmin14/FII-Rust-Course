@@ -8,7 +8,7 @@ use qtbridge::qobject;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
-use serde::{Serialize};
+use serde::Serialize;
 use windows::core::{BOOL, PCWSTR, PWSTR, Result};
 
 use windows::Win32::System::Com::{
@@ -20,14 +20,18 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::Foundation::{
     CloseHandle, FILETIME, HANDLE, HWND, LPARAM,
-    ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PARTIAL_COPY, S_FALSE, S_OK
+    ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PARTIAL_COPY,
+    S_FALSE, S_OK,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
     PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+};
 
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -40,7 +44,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumWindows, GetIconInfo, GetWindow, GetWindowLongW, GetWindowTextLengthW,
     GetWindowThreadProcessId, IsWindowVisible, HICON, ICONINFO,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, GWL_EXSTYLE, GW_OWNER
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, GWL_EXSTYLE, GW_OWNER,
 };
 
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -81,10 +85,163 @@ static ERRORS: Mutex<Vec<ProcessError>> = Mutex::new(Vec::new());
 
 const INITIAL_PROCESS_CAPACITY: usize = 256;
 const INITIAL_EXE_CAPACITY: usize = 128;
+const NET_REFERENCE_MBPS: f32 = 100.0;
 static EMPTY_ARC_STR: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(""));
 
 const GROUP_APPS: &str = "Apps";
 const GROUP_BACKGROUND: &str = "Background processes";
+
+const SYSTEM_PROCESS_INFORMATION_CLASS: i32 = 5;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        system_information_class: i32,
+        system_information: *mut c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct SystemProcessInformation {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64, // Private Working Set în bytes
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UnicodeString,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+    handle_count: u32,
+    session_id: u32,
+    unique_process_key: usize,
+    peak_virtual_size: usize,
+    virtual_size: usize,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_page_count: usize,
+    read_operation_count: i64,
+    write_operation_count: i64,
+    other_operation_count: i64,
+    read_transfer_count: i64,
+    write_transfer_count: i64,
+    other_transfer_count: i64,
+}
+
+fn read_system_process_metrics() -> HashMap<u32, SystemProcMetrics> {
+    const BYTES_PER_MB: f32 = 1024.0 * 1024.0;
+    const INITIAL_BYTES: usize = 256 * 1024;
+    const EXTRA_HEADROOM: usize = 64 * 1024;
+    const MAX_RETRIES: usize = 8;
+
+    // `Vec<u64>` garantează alinierea la 8 bytes cerută de structură
+    let mut buf: Vec<u64> = vec![0; INITIAL_BYTES.div_ceil(8)];
+    let mut return_length: u32 = 0;
+
+    let mut status = STATUS_INFO_LENGTH_MISMATCH;
+    for _ in 0..MAX_RETRIES {
+        let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+        let Ok(len_u32) = u32::try_from(buf_bytes) else {
+            return HashMap::new();
+        };
+
+        status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION_CLASS,
+                buf.as_mut_ptr().cast(),
+                len_u32,
+                &mut return_length,
+            )
+        };
+
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            break;
+        }
+
+        let needed_bytes = (return_length as usize)
+            .max(buf_bytes.saturating_mul(2))
+            .saturating_add(EXTRA_HEADROOM);
+        buf.resize(needed_bytes.div_ceil(8), 0);
+    }
+
+    if status < 0 {
+        return HashMap::new();
+    }
+
+    let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+    let bytes_used = if return_length > 0 && (return_length as usize) <= buf_bytes {
+        return_length as usize
+    } else {
+        buf_bytes
+    };
+
+    let base = buf.as_ptr().cast::<u8>();
+    let entry_size = std::mem::size_of::<SystemProcessInformation>();
+    let entry_align = std::mem::align_of::<SystemProcessInformation>();
+    let mut map = HashMap::with_capacity(INITIAL_PROCESS_CAPACITY);
+    let mut offset = 0usize;
+
+    while offset + entry_size <= bytes_used {
+        let entry = unsafe { &*(base.add(offset).cast::<SystemProcessInformation>()) };
+        let pid = entry.unique_process_id as u32;
+
+        if pid != 0 {
+            let ram_mb = (entry.working_set_private_size.max(0) as f32) / BYTES_PER_MB;
+            let times = ProcessTimes {
+                creation: entry.create_time.max(0) as u64,
+                kernel: entry.kernel_time.max(0) as u64,
+                user: entry.user_time.max(0) as u64,
+            };
+            map.insert(pid, SystemProcMetrics { ram_mb, times });
+        }
+
+        if entry.next_entry_offset == 0 {
+            break;
+        }
+
+        let step = entry.next_entry_offset as usize;
+        if step % entry_align != 0 {
+            break;
+        }
+        match offset.checked_add(step) {
+            Some(next) if next > offset && next <= bytes_used => offset = next,
+            _ => break,
+        }
+    }
+
+    map
+}
+
+
+#[derive(Clone, Copy)]
+struct SystemProcMetrics {
+    ram_mb: f32,
+    times: ProcessTimes,
+}
+
 
 fn empty_arc_str() -> Arc<str> {
     Arc::clone(&EMPTY_ARC_STR)
@@ -103,9 +260,7 @@ fn report_error(code: u8, message: String) {
     errors.push(error);
 }
 
-
 const CREATION_TIME_UNKNOWN: u64 = u64::MAX;
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
@@ -116,19 +271,15 @@ enum SortColumn {
     Cpu, Ram, Net,
 }
 
-
 #[derive(Clone, Copy)]
 struct PhysicalMemory {
-    total_bytes: u64,
-    used_bytes: u64,
+    total_bytes: u64, used_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
 struct SystemTimes {
-    idle: u64,
-    total: u64,
+    idle: u64, total: u64,
 }
-
 
 impl SortColumn {
     fn from_label(label: &str) -> Option<Self> {
@@ -145,7 +296,6 @@ impl SortColumn {
         }
     }
 
-    // La metrici (CPU, RAM, Net) primul click sortează descrescător (cei mai mari consumatori sus)
     fn default_ascending(self) -> bool {
         !matches!(self, Self::Cpu | Self::Ram | Self::Net)
     }
@@ -155,8 +305,7 @@ impl SortColumn {
 #[serde(rename_all = "camelCase")]
 pub struct ProcessBaseInfo<'a> {
     pid: u32,
-    app_name: &'a str,
-    process_name: &'a str,
+    app_name: &'a str, process_name: &'a str,
     description: &'a str,
     path: &'a str,
     icon_source: &'a str,
@@ -170,7 +319,7 @@ pub struct ProcessRefreshInfo<'a> {
     is_expanded: bool,
     group: &'a str,
     cpu: f32, cpu_ratio: f32,
-    ram_mb: u32, ram_ratio: f32,
+    ram_mb: f32, ram_ratio: f32,
     net_mbps: u16, net_ratio: f32,
 }
 
@@ -178,9 +327,8 @@ pub struct CachedProcess {
     pub pid: u32, pub parent_pid: u32,
 
     pub group: String,
-    pub app_name: String,
+    pub app_name: String, pub process_name: Arc<str>,
     pub path: Arc<str>,
-    pub process_name: Arc<str>,
     pub description: Arc<str>,
     pub icon_source: Arc<str>,
 
@@ -188,51 +336,43 @@ pub struct CachedProcess {
     pub prev_kernel_time: u64,
     pub prev_user_time: u64, pub prev_system_time: u64,
 
-    pub cpu: f32, pub cpu_ratio: f32,
-    pub ram_mb: f32, pub ram_ratio: f32,
-    pub net_mbps: f32, pub net_ratio: f32
+    pub cpu: f32, pub ram_mb: f32, pub net_mbps: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SubtreeMetrics {
-    pub cpu: f32, pub cpu_ratio: f32,
-    pub ram_mb: f32, pub ram_ratio: f32,
-    pub net_mbps: f32, pub net_ratio: f32
+    pub cpu: f32,
+    pub ram_mb: f32,
+    pub net_mbps: f32,
 }
 
 impl SubtreeMetrics {
     fn from_proc(p: &CachedProcess) -> Self {
         Self {
-            cpu: p.cpu, cpu_ratio: p.cpu_ratio,
-            ram_mb: p.ram_mb, ram_ratio: p.ram_ratio,
-            net_mbps: p.net_mbps, net_ratio: p.net_ratio
+            cpu: p.cpu,
+            ram_mb: p.ram_mb,
+            net_mbps: p.net_mbps,
         }
     }
 
     fn add_assign(&mut self, other: Self) {
         self.cpu += other.cpu;
-        self.cpu_ratio += other.cpu_ratio;
         self.ram_mb += other.ram_mb;
-        self.ram_ratio += other.ram_ratio;
         self.net_mbps += other.net_mbps;
-        self.net_ratio += other.net_ratio;
     }
 
     fn clamped(mut self) -> Self {
         self.cpu = self.cpu.clamp(0.0, 100.0);
-        self.cpu_ratio = (self.cpu / 100.0).clamp(0.0, 1.0);
-        self.ram_ratio = self.ram_ratio.clamp(0.0, 1.0);
-        self.net_ratio = self.net_ratio.clamp(0.0, 1.0);
+        self.ram_mb = self.ram_mb.max(0.0);
+        self.net_mbps = self.net_mbps.max(0.0);
         self
     }
 }
 
-
 impl Default for CachedProcess {
     fn default() -> Self {
         Self {
-            pid: u32::MAX,
-            parent_pid: 0,
+            pid: u32::MAX, parent_pid: 0,
 
             group: String::from(GROUP_BACKGROUND),
             app_name: String::from(""),
@@ -245,9 +385,7 @@ impl Default for CachedProcess {
             prev_kernel_time: 0,
             prev_user_time: 0, prev_system_time: 0,
 
-            cpu: 0.0, cpu_ratio: 0.0,
-            ram_mb: 0.0, ram_ratio: 0.0,
-            net_mbps: 0.0, net_ratio: 0.0
+            cpu: 0.0, ram_mb: 0.0, net_mbps: 0.0,
         }
     }
 }
@@ -271,9 +409,7 @@ impl CachedProcess {
                 let curr_proc = times.kernel.saturating_add(times.user);
                 let delta_proc = curr_proc.saturating_sub(prev_proc);
 
-                let cpu_pct = (delta_proc as f32 / delta_system as f32) * 100.0;
-                self.cpu = cpu_pct.clamp(0.0, 100.0);
-                self.cpu_ratio = (self.cpu / 100.0).clamp(0.0, 1.0);
+                self.cpu = ((delta_proc as f32 / delta_system as f32) * 100.0).clamp(0.0, 100.0);
             }
         }
 
@@ -282,9 +418,8 @@ impl CachedProcess {
         self.prev_system_time = current_system_time;
     }
 
-    fn update_memory(&mut self, usage: MemoryUsage) {
-        self.ram_mb = usage.ram_mb;
-        self.ram_ratio = usage.ram_ratio;
+    fn update_memory(&mut self, ram_mb: f32) {
+        self.ram_mb = ram_mb;
     }
 
     fn update_group(&mut self, has_visible_window: bool) {
@@ -325,12 +460,6 @@ struct ProcessTimes {
     kernel: u64, user: u64,
 }
 
-#[derive(Clone, Copy)]
-struct MemoryUsage {
-    ram_mb: f32, ram_ratio: f32,
-}
-
-
 enum RefreshSpeed {
     High, Medium, Low,
     Paused,
@@ -368,12 +497,16 @@ pub struct Processes {
     roots: Vec<u32>,
 
     search_filter: String,
-    sort_column: SortColumn, sort_order: bool, // 0 - asc, 1 - desc
+    sort_column: SortColumn,
+    sort_order: bool, // false = asc, true = desc
     refresh_speed_ms: u16,
     paused: bool,
     prev_system_times: Option<SystemTimes>,
 
-    total_cpu: f32, total_ram_mb: f64, total_net: f32
+    total_cpu: f32,
+    total_ram_mb: f64,
+    total_phys_mb: f64,
+    total_net: f32,
 }
 
 impl Default for Processes {
@@ -388,16 +521,18 @@ impl Default for Processes {
             roots: Vec::with_capacity(64),
 
             search_filter: String::new(),
-            sort_column: SortColumn::ProcessName, sort_order: false,
+            sort_column: SortColumn::ProcessName,
+            sort_order: false,
             refresh_speed_ms: 1000,
             paused: false,
 
             prev_system_times: None,
-            total_cpu: 0.0, total_ram_mb: 0.0, total_net: 0.0
+            total_cpu: 0.0,
+            total_ram_mb: 0.0, total_phys_mb: 0.0,
+            total_net: 0.0,
         }
     }
 }
-
 
 fn utf16_slice_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -411,9 +546,9 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct LangAndCodePage {
-    language: u16, code_page: u16,
+    language: u16,
+    code_page: u16,
 }
-
 
 struct OwnedHandle(HANDLE);
 
@@ -473,11 +608,9 @@ impl Drop for DcGuard {
     }
 }
 
-
 fn snapshot_processes() -> Result<OwnedHandle> {
     unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map(OwnedHandle)
 }
-
 
 fn read_snapshot(capacity_hint: usize) -> Result<Vec<SnapshotEntry>> {
     let snapshot = snapshot_processes()?;
@@ -599,7 +732,7 @@ fn read_physical_memory() -> Option<PhysicalMemory> {
     let total_bytes = memory_status.ullTotalPhys;
     let used_bytes = total_bytes.saturating_sub(memory_status.ullAvailPhys);
 
-    Some(PhysicalMemory {total_bytes, used_bytes })
+    Some(PhysicalMemory {total_bytes, used_bytes})
 }
 
 fn open_process(pid: u32) -> Option<OwnedHandle> {
@@ -628,10 +761,8 @@ fn read_process_times(handle: HANDLE) -> Option<ProcessTimes> {
     unsafe {
         GetProcessTimes(
             handle,
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
+            &mut creation, &mut exit,
+            &mut kernel, &mut user,
         )
     }
     .ok()?;
@@ -643,24 +774,38 @@ fn read_process_times(handle: HANDLE) -> Option<ProcessTimes> {
     })
 }
 
-fn read_memory_usage(handle: HANDLE, total_phys: u64) -> Option<MemoryUsage> {
+fn read_memory_usage(handle: HANDLE) -> Option<f32> {
+    const BYTES_PER_MB: f32 = 1024.0 * 1024.0;
+
+    // 1. Private Working Set (exclude paginile partajate, aliniat cu Task Manager)
+    let cb_ex2 = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    let mut counters_ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: cb_ex2,
+        ..Default::default()
+    };
+
+    let ok_ex2 = unsafe {
+        GetProcessMemoryInfo(
+            handle,
+            std::ptr::addr_of_mut!(counters_ex2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            cb_ex2,
+        )
+    }
+    .is_ok();
+
+    if ok_ex2 {
+        return Some(counters_ex2.PrivateWorkingSetSize as f32 / BYTES_PER_MB);
+    }
+
+    // 2. Fallback pe WorkingSetSize pentru versiuni mai vechi de Windows
     let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    let mut process_mem_counters = PROCESS_MEMORY_COUNTERS {
+    let mut counters = PROCESS_MEMORY_COUNTERS {
         cb,
         ..Default::default()
     };
 
-    unsafe { GetProcessMemoryInfo(handle, &mut process_mem_counters, cb) }.ok()?;
-
-    let working_set = process_mem_counters.WorkingSetSize;
-    Some(MemoryUsage {
-        ram_mb: (working_set as f32) / (1024.0 * 1024.0),
-        ram_ratio: if total_phys > 0 {
-            ((working_set as f64 / total_phys as f64) as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        },
-    })
+    unsafe { GetProcessMemoryInfo(handle, &mut counters, cb) }.ok()?;
+    Some(counters.WorkingSetSize as f32 / BYTES_PER_MB)
 }
 
 fn is_ignorable_query_error(e: &windows::core::Error) -> bool {
@@ -714,8 +859,7 @@ fn make_top_down_bgra_bmi(width: i32, height: i32) -> Option<BITMAPINFO> {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: width, biHeight: neg_height,
         biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
+        biBitCount: 32, biCompression: BI_RGB.0,
         ..BITMAPINFOHEADER::default()
     };
     Some(bmi)
@@ -742,7 +886,6 @@ fn compute_subtree(
     totals.insert(pid, total);
     total
 }
-
 
 unsafe fn extract_rgba_from_hicon(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let mut raw_icon_info = ICONINFO::default();
@@ -880,14 +1023,21 @@ fn derive_name(description: &str, process_name: &str) -> String {
     let is_valid = !desc.is_empty() && !desc.starts_with("TODO:");
 
     let name = if is_valid { desc } else { process_name };
-    match name.len().checked_sub(4).filter(|&i| i > 0).and_then(|i| name.get(i..).map(|ext| (i, ext))) {
+    match name
+        .len()
+        .checked_sub(4)
+        .filter(|&i| i > 0)
+        .and_then(|i| name.get(i..).map(|ext| (i, ext)))
+    {
         Some((i, ext)) if ext.eq_ignore_ascii_case(".exe") => name[..i].to_string(),
         _ => name.to_string(),
     }
 }
 
-
-fn resolve_exe_metadata(exe_cache: &mut HashMap<Arc<str>, ExeMetadata>, process: &mut CachedProcess) {
+fn resolve_exe_metadata(
+    exe_cache: &mut HashMap<Arc<str>, ExeMetadata>,
+    process: &mut CachedProcess,
+) {
     if let Some(exe_meta) = exe_cache.get(&process.path) {
         process.description = Arc::clone(&exe_meta.description);
         process.icon_source = Arc::clone(&exe_meta.icon_source);
@@ -920,13 +1070,13 @@ fn resolve_exe_metadata(exe_cache: &mut HashMap<Arc<str>, ExeMetadata>, process:
     }
 }
 
-
 fn build_cached_process(
     entry: &SnapshotEntry,
     process_handle: Option<&OwnedHandle>,
-    times: Option<ProcessTimes>, current_system_time: Option<u64>,
+    times: Option<ProcessTimes>,
+    ram_mb: Option<f32>,
+    current_system_time: Option<u64>,
     exe_cache: &mut HashMap<Arc<str>, ExeMetadata>,
-    total_phys: u64,
     visible_window_pids: &HashSet<u32>,
 ) -> CachedProcess {
     let (prev_kernel_time, prev_user_time, prev_system_time) = match (times, current_system_time) {
@@ -935,10 +1085,13 @@ fn build_cached_process(
     };
 
     let mut process_buffer = CachedProcess {
-        pid: entry.pid, parent_pid: entry.parent_pid,
+        pid: entry.pid,
+        parent_pid: entry.parent_pid,
         process_name: Arc::from(entry.process_name.as_str()),
         creation_time: times.map_or(CREATION_TIME_UNKNOWN, |t| t.creation),
-        prev_kernel_time, prev_user_time, prev_system_time,
+        prev_kernel_time,
+        prev_user_time,
+        prev_system_time,
         ..Default::default()
     };
 
@@ -963,8 +1116,8 @@ fn build_cached_process(
         derive_name(&process_buffer.description, &process_buffer.process_name);
     process_buffer.update_group(visible_window_pids.contains(&entry.pid));
 
-    if let Some(usage) = process_handle.and_then(|h| read_memory_usage(h.get(), total_phys)) {
-        process_buffer.update_memory(usage);
+    if let Some(ram_mb) = ram_mb {
+        process_buffer.update_memory(ram_mb);
     }
 
     process_buffer
@@ -973,28 +1126,27 @@ fn build_cached_process(
 fn refresh_cached_process(
     cached: &mut CachedProcess,
     parent_pid: u32,
-    process_handle: Option<&OwnedHandle>,
     times: Option<ProcessTimes>,
+    ram_mb: Option<f32>,
     current_system_time: Option<u64>,
-    total_phys: u64,
     visible_window_pids: &HashSet<u32>,
 ) {
     if let (Some(times), Some(sys_time)) = (times, current_system_time) {
         cached.update_cpu(times, sys_time);
     }
 
-    if let Some(usage) = process_handle.and_then(|h| read_memory_usage(h.get(), total_phys)) {
-        cached.update_memory(usage);
+    if let Some(ram_mb) = ram_mb {
+        cached.update_memory(ram_mb);
     }
 
     cached.update_group(visible_window_pids.contains(&cached.pid));
     cached.parent_pid = parent_pid;
 }
 
-
 fn extract_file_description(path_lpcwstr: PCWSTR) -> String {
     let mut dummy_handle: u32 = 0;
-    let version_info_size = unsafe { GetFileVersionInfoSizeW(path_lpcwstr, Some(&mut dummy_handle)) };
+    let version_info_size =
+        unsafe { GetFileVersionInfoSizeW(path_lpcwstr, Some(&mut dummy_handle)) };
     if version_info_size == 0 {
         return String::new();
     }
@@ -1007,7 +1159,8 @@ fn extract_file_description(path_lpcwstr: PCWSTR) -> String {
             version_info_size,
             buffer.as_mut_ptr().cast(),
         )
-    }.is_ok();
+    }
+    .is_ok();
     if !info_ok {
         return String::new();
     }
@@ -1053,7 +1206,8 @@ fn extract_file_description(path_lpcwstr: PCWSTR) -> String {
     };
 
     if found.as_bool() && !value_ptr.is_null() && value_len > 0 {
-        let value = unsafe { std::slice::from_raw_parts(value_ptr.cast::<u16>(), value_len as usize) };
+        let value =
+            unsafe { std::slice::from_raw_parts(value_ptr.cast::<u16>(), value_len as usize) };
         let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
         String::from_utf16_lossy(&value[..end]).trim().to_string()
     } else {
@@ -1077,16 +1231,19 @@ fn is_valid_parent(child: &CachedProcess, parent: &CachedProcess) -> bool {
     true
 }
 
-
 fn cmp_ascii_ignore_case(a: &str, b: &str) -> Ordering {
     a.bytes()
         .map(|c| c.to_ascii_lowercase())
         .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
-fn sort_pids_by_display(pids: &mut [u32], cache: &HashMap<u32, CachedProcess>, 
+fn sort_pids_by_display(
+    pids: &mut [u32],
+    cache: &HashMap<u32, CachedProcess>,
     totals: Option<&HashMap<u32, SubtreeMetrics>>,
-    column: SortColumn, order: bool) {
+    column: SortColumn,
+    order: bool,
+) {
     pids.sort_unstable_by(|a, b| {
         let pa = &cache[a];
         let pb = &cache[b];
@@ -1110,8 +1267,12 @@ fn sort_pids_by_display(pids: &mut [u32], cache: &HashMap<u32, CachedProcess>,
                 ra.total_cmp(&rb)
             }
             SortColumn::Net => {
-                let na = totals.and_then(|t| t.get(a)).map_or(pa.net_mbps, |m| m.net_mbps);
-                let nb = totals.and_then(|t| t.get(b)).map_or(pb.net_mbps, |m| m.net_mbps);
+                let na = totals
+                    .and_then(|t| t.get(a))
+                    .map_or(pa.net_mbps, |m| m.net_mbps);
+                let nb = totals
+                    .and_then(|t| t.get(b))
+                    .map_or(pb.net_mbps, |m| m.net_mbps);
                 na.total_cmp(&nb)
             }
         };
@@ -1129,7 +1290,7 @@ fn append_subtree(
     depth: u16,
     children_by_parent: &HashMap<u32, Vec<u32>>,
     expanded_pids: &HashSet<u32>,
-    visible_rows: &mut Vec<ProcessTreeRow>
+    visible_rows: &mut Vec<ProcessTreeRow>,
 ) {
     let children = children_by_parent.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
     let is_expanded = !children.is_empty() && expanded_pids.contains(&pid);
@@ -1154,7 +1315,6 @@ fn append_subtree(
         }
     }
 }
-
 
 impl Processes {
     fn update_total_cpu(&mut self, current: SystemTimes) {
@@ -1181,23 +1341,33 @@ impl Processes {
         }
         let current_system_time = system_times.map(|t| t.total);
 
-        let total_phys = match read_physical_memory() {
-            Some(mem) => {
-                let used_mb = mem.used_bytes as f64 / (1024.0 * 1024.0);
-                if self.total_ram_mb != used_mb {
-                    self.set_total_ram_mb(used_mb);
-                }
-                mem.total_bytes
-            }
-            None => 0,
-        };
+        if let Some(mem) = read_physical_memory() {
+            self.set_total_ram_mb(mem.used_bytes as f64 / (1024.0 * 1024.0));
+            self.total_phys_mb = mem.total_bytes as f64 / (1024.0 * 1024.0);
+        }
 
         let visible_window_pids = collect_visible_window_pids();
 
+        let sys_metrics = read_system_process_metrics();
+
         let mut added = Vec::new();
         for entry in &entries {
-            let process_handle = open_process(entry.pid);
-            let times = process_handle.as_ref().and_then(|h| read_process_times(h.get()));
+            let sys_entry = sys_metrics.get(&entry.pid).copied();
+
+            // Handle-ul rămâne necesar doar la Cache Miss (pentru path/icon/description)
+            // sau ca fallback dacă `sys_entry` lipsește
+            let process_handle = if sys_entry.is_none() || !self.cache.contains_key(&entry.pid) {
+                open_process(entry.pid)
+            } else {
+                None
+            };
+
+            let times = sys_entry
+                .map(|m| m.times)
+                .or_else(|| process_handle.as_ref().and_then(|h| read_process_times(h.get())));
+            let ram_mb = sys_entry
+                .map(|m| m.ram_mb)
+                .or_else(|| process_handle.as_ref().and_then(|h| read_memory_usage(h.get())));
 
             if let Some(cached) = self
                 .cache
@@ -1207,21 +1377,20 @@ impl Processes {
                 refresh_cached_process(
                     cached,
                     entry.parent_pid,
-                    process_handle.as_ref(),
                     times,
+                    ram_mb,
                     current_system_time,
-                    total_phys,
                     &visible_window_pids,
                 );
             } else {
-                // === PROCES NOU SAU PID RECICLAT (Cache Miss) ===
+                let process_handle = process_handle.or_else(|| open_process(entry.pid));
                 let process_buffer = build_cached_process(
                     entry,
                     process_handle.as_ref(),
                     times,
+                    ram_mb,
                     current_system_time,
                     &mut self.exe_cache,
-                    total_phys,
                     &visible_window_pids,
                 );
                 self.cache.insert(entry.pid, process_buffer);
@@ -1257,9 +1426,10 @@ impl Processes {
                 .filter(|p| {
                     !p.process_name.eq_ignore_ascii_case("explorer.exe")
                         || proc.process_name.eq_ignore_ascii_case("explorer.exe")
-                }) {
-                    parent_of.insert(pid, parent.pid);
-                }
+                })
+            {
+                parent_of.insert(pid, parent.pid);
+            }
         }
 
         for &pid in self.cache.keys() {
@@ -1302,15 +1472,19 @@ impl Processes {
 
     pub fn sort_hierarchy(&mut self) {
         sort_pids_by_display(
-            &mut self.roots, &self.cache,
+            &mut self.roots,
+            &self.cache,
             Some(&self.subtree_totals),
-            self.sort_column, self.sort_order,
+            self.sort_column,
+            self.sort_order,
         );
         for children in self.children_by_parent.values_mut() {
             sort_pids_by_display(
-                children, &self.cache,
+                children,
+                &self.cache,
                 Some(&self.subtree_totals),
-                self.sort_column, self.sort_order,
+                self.sort_column,
+                self.sort_order,
             );
         }
 
@@ -1357,7 +1531,7 @@ impl Processes {
                         let totals = (row.child_count > 0)
                             .then(|| self.subtree_totals.get(&row.pid))
                             .flatten();
-                        get_process_refresh_info(proc, row, totals)
+                        get_process_refresh_info(proc, row, totals, self.total_phys_mb)
                     })
                 })
                 .collect();
@@ -1376,8 +1550,11 @@ impl Processes {
             .collect();
 
         sort_pids_by_display(
-            &mut matching_pids, &self.cache, None, 
-            self.sort_column, self.sort_order
+            &mut matching_pids,
+            &self.cache,
+            None,
+            self.sort_column,
+            self.sort_order,
         );
 
         matching_pids
@@ -1386,10 +1563,11 @@ impl Processes {
                 self.cache.get(&pid).map(|proc| {
                     let flat_row = ProcessTreeRow {
                         pid,
-                        depth: 0, child_count: 0,
+                        depth: 0,
+                        child_count: 0,
                         is_expanded: false,
                     };
-                    get_process_refresh_info(proc, &flat_row, None)
+                    get_process_refresh_info(proc, &flat_row, None, self.total_phys_mb)
                 })
             })
             .collect()
@@ -1408,12 +1586,24 @@ fn get_process_base_info(proc: &CachedProcess) -> ProcessBaseInfo<'_> {
 }
 
 fn get_process_refresh_info<'a>(
-    proc: &'a CachedProcess, row: &ProcessTreeRow,
-    totals: Option<&SubtreeMetrics>
+    proc: &'a CachedProcess,
+    row: &ProcessTreeRow,
+    totals: Option<&SubtreeMetrics>,
+    total_phys_mb: f64,
 ) -> ProcessRefreshInfo<'a> {
     let m = totals
         .copied()
         .unwrap_or_else(|| SubtreeMetrics::from_proc(proc));
+
+    let cpu = m.cpu.clamp(0.0, 100.0);
+    let cpu_ratio = (cpu / 100.0).clamp(0.0, 1.0);
+    // Calculat din MB / total_phys_mb înainte de conversia la GB pentru afișare
+    let ram_ratio = if total_phys_mb > 0.0 {
+        (m.ram_mb as f64 / total_phys_mb).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let net_ratio = (m.net_mbps / NET_REFERENCE_MBPS).clamp(0.0, 1.0);
 
     ProcessRefreshInfo {
         pid: proc.pid,
@@ -1421,12 +1611,14 @@ fn get_process_refresh_info<'a>(
         child_count: row.child_count.min(u8::MAX as usize) as u8,
         is_expanded: row.is_expanded,
         group: &proc.group,
-        cpu: m.cpu, cpu_ratio: m.cpu_ratio,
-        ram_mb: m.ram_mb.round().max(0.0) as u32, ram_ratio: m.ram_ratio,
-        net_mbps: m.net_mbps.round().max(0.0) as u16, net_ratio: m.net_ratio
+        cpu,
+        cpu_ratio,
+        ram_mb: (m.ram_mb * 10.0).round() / 10.0,
+        ram_ratio,
+        net_mbps: m.net_mbps.round().max(0.0) as u16,
+        net_ratio,
     }
 }
-
 
 #[qobject(Singleton)]
 impl Processes {
@@ -1465,9 +1657,11 @@ impl Processes {
                 total_ram_mb: self.total_ram_mb,
                 total_net_mbps: self.total_net,
 
-                added: Vec::new(), removed: Vec::new(),
-                rows: Vec::new()
-            }).unwrap()
+                added: Vec::new(),
+                removed: Vec::new(),
+                rows: Vec::new(),
+            })
+            .unwrap()
         } else {
             let (added_pids, removed) = match self.collect_processes() {
                 Ok(changes) => changes,
@@ -1479,8 +1673,9 @@ impl Processes {
                         total_ram_mb: self.total_ram_mb,
                         total_net_mbps: self.total_net,
 
-                        added: Vec::new(), removed: Vec::new(),
-                        rows: Vec::new()
+                        added: Vec::new(),
+                        removed: Vec::new(),
+                        rows: Vec::new(),
                     };
 
                     report_error(3, e.message());
@@ -1500,8 +1695,9 @@ impl Processes {
                 total_ram_mb: self.total_ram_mb,
                 total_net_mbps: self.total_net,
 
-                added, removed,
-                rows
+                added,
+                removed,
+                rows,
             };
 
             serde_json::to_string(&final_proc).unwrap_or_else(|_| String::from("{}"))
@@ -1519,7 +1715,6 @@ impl Processes {
 
         self.rows_only_response()
     }
-
 
     #[qslot]
     pub fn filter_by_name(&mut self, name: String) -> String {
@@ -1541,7 +1736,6 @@ impl Processes {
 
         self.rows_only_response()
     }
-
 
     #[qslot]
     pub fn kill_process(&mut self, pid: u32) {

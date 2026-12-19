@@ -1,3 +1,2 @@
 Calculare network
-Calcularea total RAM+CPU+NETWORK
 Deschide thread separat pentru colectarea proceselor

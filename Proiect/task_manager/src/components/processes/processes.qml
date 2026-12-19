@@ -22,7 +22,7 @@ Item {
     property bool sortDescending: false
 
     property real totalCpu: 0
-    property int totalRamMb: 0
+    property real totalRamMb: 0
     property real totalNetMbps: 0
 
 
@@ -88,8 +88,6 @@ Item {
                 meta[base.pid] = base
             }
         
-        root.processMeta = meta
-
         var rows = resp.rows || []
         var appsCount = 0, bgCount = 0
 
@@ -115,8 +113,8 @@ Item {
                 iconColor: info.iconSource !== "" ? "transparent" : "#394867",
 
                 cpu: (r.cpu || 0).toFixed(1) + "%", cpuRatio: r.cpuRatio || 0,
-                ram: (r.ramMb || 0).toFixed(0), ramRatio: r.ramRatio || 0,
-                net: (r.netMbps || 0).toFixed(0), etRatio: r.netRatio || 0
+                ram: (r.ramMb || 0).toFixed(2), ramRatio: r.ramRatio || 0,
+                net: (r.netMbps || 0).toFixed(0), netRatio: r.netRatio || 0
             }
 
             if (k < processesModel.count) processesModel.set(k, item)
@@ -266,7 +264,7 @@ Item {
                         required property int index
 
                         readonly property string metricTotal: index === 0 ? root.totalCpu.toFixed(1) + "%"
-                            : (index === 1 ? ((root.totalRamMb) / 1000).toFixed(2).toString()
+                            : (index === 1 ? ((root.totalRamMb) / 1024.0).toFixed(2).toString()
                                 : root.totalNetMbps.toFixed(2))
 
                         Layout.fillWidth: true; Layout.fillHeight: true
@@ -783,12 +781,7 @@ Item {
             text: {
                 switch (badge.iconKind) {
                     case "browser":  return "🌐"
-                    case "code":     return "<>"
-                    case "folder":   return "📁"
                     case "terminal": return ">_"
-                    case "music":    return "♪"
-                    case "image":    return "▣"
-                    case "network":  return "◈"
                     case "audio":    return "ılı"
                     default:         return "⚙"
                 }
