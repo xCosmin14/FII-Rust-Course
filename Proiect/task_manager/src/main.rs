@@ -153,8 +153,7 @@ fn apply_windows_app_icon(is_dark: bool) {
             hinstance,
             icon_id,
             IMAGE_ICON,
-            16,
-            16,
+            16, 16,
             LR_DEFAULTSIZE | LR_SHARED,
         );
 
