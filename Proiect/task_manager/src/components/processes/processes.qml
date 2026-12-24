@@ -33,7 +33,14 @@ Item {
     ]
 
     signal endTaskRequested(int pid)
-    signal openFileLocationRequested(string executablePath)
+    onEndTaskRequested: (pid) => {
+        Processes.kill_process(pid)
+        root.applyProcessesJson(Processes.refresh_processes(), false)
+    }
+
+    signal openFileLocationRequested(int pid)
+    onOpenFileLocationRequested: (pid) => Processes.open_process_location(pid)
+
     signal searchOnlineRequested(string appName)
     signal propertiesRequested(string executablePath)
 
@@ -169,17 +176,19 @@ Item {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
                 hoverEnabled: true 
+                acceptedButtons: Qt.NoButton
             }
         }
         MenuSeparator {}
         MenuItem {
             text: "Open file location"
-            onTriggered: if (root.contextProcess) root.openFileLocationRequested(root.contextProcess.path)
+            onTriggered: if (root.contextProcess) root.openFileLocationRequested(root.contextProcess.pid)
 
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
                 hoverEnabled: true 
+                acceptedButtons: Qt.NoButton
             }
         }
         MenuItem {

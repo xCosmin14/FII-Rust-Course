@@ -9,20 +9,24 @@ use qtbridge::qobject;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
 use serde::Serialize;
-use windows::core::{BOOL, PCWSTR, PWSTR, Result};
+use windows::core::{w, HSTRING, BOOL, PCWSTR, PWSTR, Result};
 
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
+    ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PARTIAL_COPY, S_FALSE, S_OK,
+};
 use windows::Win32::System::Threading::{
     GetProcessTimes, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    PROCESS_VM_READ,
 };
-use windows::Win32::Foundation::{
-    CloseHandle, FILETIME, HANDLE, HWND, LPARAM,
-    ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PARTIAL_COPY,
-    S_FALSE, S_OK,
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetIconInfo, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, HICON, ICONINFO, IsWindowVisible, PostMessageW, SW_HIDE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
@@ -39,12 +43,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use windows::Win32::UI::Shell::{
-    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GetIconInfo, GetWindow, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsWindowVisible, HICON, ICONINFO,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, GWL_EXSTYLE, GW_OWNER,
+    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, ShellExecuteW,
+    ILCreateFromPathW, SHOpenFolderAndSelectItems, ILFree
 };
 
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -93,6 +93,24 @@ const GROUP_BACKGROUND: &str = "Background processes";
 
 const SYSTEM_PROCESS_INFORMATION_CLASS: i32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+
+pub fn terminate_elevated_fallback(pid: u32) -> bool {
+    // /F = forțat, /T = include și procesele copil
+    let params = HSTRING::from(format!("/F /T /PID {pid}"));
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            w!("taskkill.exe"),
+            PCWSTR::from_raw(params.as_ptr()),
+            None,
+            SW_HIDE,
+        )
+    };
+    // În Win32, o valoare > 32 înseamnă succes; 5 = utilizatorul a refuzat UAC
+    (res.0 as isize) > 32
+}
 
 
 #[link(name = "ntdll")]
@@ -507,6 +525,9 @@ pub struct Processes {
     total_ram_mb: f64,
     total_phys_mb: f64,
     total_net: f32,
+
+    process_close_error: bool,
+    process_handle_open_error: bool
 }
 
 impl Default for Processes {
@@ -530,6 +551,9 @@ impl Default for Processes {
             total_cpu: 0.0,
             total_ram_mb: 0.0, total_phys_mb: 0.0,
             total_net: 0.0,
+
+            process_close_error: false,
+            process_handle_open_error: false
         }
     }
 }
@@ -653,27 +677,30 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     res.is_ok() && cloaked != 0
 }
 
-unsafe extern "system" fn enum_visible_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+fn is_main_app_window(hwnd: HWND) -> bool {
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        return BOOL::from(true);
+        return false;
     }
 
-    // Fereastră deținută (dialog/popup) => nu e fereastra principală a aplicației
     let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }
         .map(|owner| !owner.is_invalid())
         .unwrap_or(false);
     if has_owner {
-        return BOOL::from(true);
+        return false;
     }
 
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
     let is_tool_window = (ex_style & (WS_EX_TOOLWINDOW.0 as i32)) != 0;
     let is_app_window = (ex_style & (WS_EX_APPWINDOW.0 as i32)) != 0;
     if is_tool_window && !is_app_window {
-        return BOOL::from(true);
+        return false;
     }
 
-    if unsafe { GetWindowTextLengthW(hwnd) } == 0 || is_window_cloaked(hwnd) {
+    (unsafe { GetWindowTextLengthW(hwnd) }) > 0 && !is_window_cloaked(hwnd)
+}
+
+unsafe extern "system" fn enum_visible_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !is_main_app_window(hwnd) {
         return BOOL::from(true);
     }
 
@@ -687,12 +714,44 @@ unsafe extern "system" fn enum_visible_windows_proc(hwnd: HWND, lparam: LPARAM) 
     BOOL::from(true)
 }
 
+struct WindowCollector {
+    target_pid: u32,
+    hwnds: Vec<HWND>,
+}
+
+unsafe extern "system" fn enum_process_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !is_main_app_window(hwnd) {
+        return BOOL::from(true);
+    }
+
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+
+    let collector = unsafe { &mut *(lparam.0 as *mut WindowCollector) };
+    if pid == collector.target_pid {
+        collector.hwnds.push(hwnd);
+    }
+
+    BOOL::from(true)
+}
+
+fn collect_process_windows(target_pid: u32) -> Vec<HWND> {
+    let mut collector = WindowCollector {
+        target_pid,
+        hwnds: Vec::new(),
+    };
+    let lparam = LPARAM(std::ptr::addr_of_mut!(collector) as isize);
+    let _ = unsafe { EnumWindows(Some(enum_process_windows_proc), lparam) };
+    collector.hwnds
+}
+
 fn collect_visible_window_pids() -> HashSet<u32> {
     let mut pids = HashSet::with_capacity(64);
     let lparam = LPARAM(std::ptr::addr_of_mut!(pids) as isize);
     let _ = unsafe { EnumWindows(Some(enum_visible_windows_proc), lparam) };
     pids
 }
+
 
 fn read_system_time() -> Option<SystemTimes> {
     let mut global_system_idle_time = FILETIME::default();
@@ -1491,6 +1550,24 @@ impl Processes {
         self.rebuild_visible_rows();
     }
 
+    fn collect_subtree_pids(&self, root_pid: u32) -> Vec<u32> {
+        let mut pids = Vec::new();
+        let mut stack = vec![root_pid];
+        let mut visited = HashSet::new();
+
+        while let Some(curr) = stack.pop() {
+            if !visited.insert(curr) {
+                continue;
+            }
+            pids.push(curr);
+            if let Some(children) = self.children_by_parent.get(&curr) {
+                stack.extend(children.iter().copied());
+            }
+        }
+
+        pids
+    }
+
     pub fn rebuild_visible_rows(&mut self) {
         self.visible_rows.clear();
         for &root_pid in &self.roots {
@@ -1571,6 +1648,53 @@ impl Processes {
                 })
             })
             .collect()
+    }
+
+    fn terminate_single_process(&mut self, pid: u32) {
+        if pid == 0 || pid == 4 || pid == std::process::id() {
+            return;
+        }
+
+        let handle = match unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) } {
+            Ok(h) => OwnedHandle(h),
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+                return;
+            }
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                report_error(5, format!("Access denied when opening PID {pid}"));
+                self.process_handle_open_error = true;
+                return;
+            }
+            Err(e) => {
+                report_error(5, format!("Cannot open PID {pid}: {}", e.message()));
+                self.process_handle_open_error = true;
+                return;
+            }
+        };
+
+        let hwnds = collect_process_windows(pid);
+        if !hwnds.is_empty() {
+            let mut sent_any = false;
+            for hwnd in hwnds {
+                if unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+                    sent_any = true;
+                }
+            }
+
+            if sent_any && unsafe { WaitForSingleObject(handle.get(), 1000) } == WAIT_OBJECT_0 {
+                return;
+            }
+        }
+
+        if let Err(e) = unsafe { TerminateProcess(handle.get(), 1) } {
+            let msg = if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                format!("Access denied when terminating PID {pid}")
+            } else {
+                format!("Cannot terminate PID {pid}: {}", e.message())
+            };
+            report_error(5, msg);
+            self.process_close_error = true;
+        }
     }
 }
 
@@ -1739,12 +1863,58 @@ impl Processes {
 
     #[qslot]
     pub fn kill_process(&mut self, pid: u32) {
-        todo!()
+        self.process_handle_open_error = false;
+        self.process_close_error = false;
+        
+        terminate_elevated_fallback(pid);
+
+        for target_pid in self.collect_subtree_pids(pid) {
+            self.terminate_single_process(target_pid);
+        }
     }
 
     #[qslot]
     pub fn open_process_location(&self, pid: u32) {
-        todo!()
+        let Some(proc) = self.cache.get(&pid) else {
+            return;
+        };
+        if proc.path.is_empty() {
+            return;
+        }
+
+        let _cg = ComGuard::init();
+
+        let path = proc.path.to_string();
+
+        std::thread::spawn(move || {
+            let _cg = ComGuard::init();
+
+            let wide_path: Vec<u16> = path
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let path_ptr = PCWSTR::from_raw(wide_path.as_ptr());
+
+            unsafe {
+                let pidl = ILCreateFromPathW(path_ptr);
+                if pidl.is_null() {
+                    report_error(
+                        5,
+                        format!("Cannot resolve shell item for path: {path}"),
+                    );
+                    return;
+                }
+
+                if let Err(e) = SHOpenFolderAndSelectItems(pidl, None, 0) {
+                    report_error(
+                        5,
+                        format!("Cannot open Explorer for {path}: {}", e.message()),
+                    );
+                }
+
+                ILFree(Some(pidl));
+            }
+        });
     }
 
     #[qslot]
