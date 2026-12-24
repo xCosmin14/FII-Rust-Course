@@ -3,3 +3,4 @@ Deschide thread separat pentru colectarea proceselor
 Properties + Search Online pe procese
 Startup processes
 Performance
+Afisarea erorilor
