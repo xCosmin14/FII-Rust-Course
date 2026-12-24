@@ -113,6 +113,43 @@ pub fn terminate_elevated_fallback(pid: u32) -> bool {
 }
 
 
+pub fn is_system_process(proc: &CachedProcess) -> bool {
+    if proc.pid <= 4 || proc.path.is_empty() {
+        return true;
+    }
+
+    let win_dir = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| String::from(r"C:\Windows"));
+    let win_dir = win_dir.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let path_lower = proc.path.to_ascii_lowercase();
+
+    path_lower.starts_with(&win_dir)
+        && matches!(
+            path_lower.as_bytes().get(win_dir.len()),
+            Some(b'\\') | Some(b'/')
+        )
+}
+
+pub fn percent_encode_query(input: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                let _ = write!(&mut out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtQuerySystemInformation(
@@ -1919,7 +1956,34 @@ impl Processes {
 
     #[qslot]
     pub fn search_online(&self, pid: u32) {
-        todo!()
+        let Some(proc) = self.cache.get(&pid) else {
+            return;
+        };
+
+        let target_name = if !proc.process_name.is_empty() {
+        proc.process_name.as_ref()
+        } else if !proc.app_name.is_empty() {
+            proc.app_name.as_str()
+        } else {
+            return;
+        };
+
+        let query = if is_system_process(proc) {
+            format!("[win32] {target_name}")
+        } else {
+            target_name.to_string()
+        };
+
+        let url = format!(
+            "https://www.google.com/search?q={}",
+            percent_encode_query(&query)
+        );
+
+        std::thread::spawn(move || {
+        if let Err(e) = open::that(&url) {
+            report_error(7, format!("Can't search for '{query}': {e}"));
+        }
+    });
     }
 
     #[qslot]

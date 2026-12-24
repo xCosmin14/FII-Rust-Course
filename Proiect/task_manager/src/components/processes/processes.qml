@@ -41,7 +41,9 @@ Item {
     signal openFileLocationRequested(int pid)
     onOpenFileLocationRequested: (pid) => Processes.open_process_location(pid)
 
-    signal searchOnlineRequested(string appName)
+    signal searchOnlineRequested(int pid)
+    onSearchOnlineRequested: (pid) => Processes.search_online(pid)
+
     signal propertiesRequested(string executablePath)
 
 
@@ -193,12 +195,13 @@ Item {
         }
         MenuItem {
             text: "Search online"
-            onTriggered: if (root.contextProcess) root.searchOnlineRequested(root.contextProcess.appName)
+            onTriggered: if (root.contextProcess) root.searchOnlineRequested(root.contextProcess.pid)
 
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
                 hoverEnabled: true 
+                acceptedButtons: Qt.NoButton
             }
         }
         MenuItem {
